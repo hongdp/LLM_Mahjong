@@ -705,6 +705,22 @@ ZOO.update({
     "convformer_m_v3r_m46": (lambda: ConvFormer46(
         160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r"), False),
+    # ConvFormer46 constant-head-dim (dh=32) scaling rungs (exp125 ml/l/xl + xs/s for Chinchilla IsoCost)
+    "convformer_xs_v3r_m46": (lambda: ConvFormer46(
+        96, 4, 3, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
+    "convformer_s_v3r_m46": (lambda: ConvFormer46(
+        128, 5, 4, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
+    "convformer_ml_v3r_m46": (lambda: ConvFormer46(
+        192, 10, 6, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
+    "convformer_l_v3r_m46": (lambda: ConvFormer46(
+        256, 8, 8, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
+    "convformer_xl_v3r_m46": (lambda: ConvFormer46(
+        288, 11, 9, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
     # exp67: same trunk/head, value path additionally reads the 319-dim oracle
     # (hidden-state) features; policy keys load from any *_v3r_m46 checkpoint
     "convformer_m_v3r_m46_oc": (lambda: ConvFormer46(

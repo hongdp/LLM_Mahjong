@@ -1,0 +1,15 @@
+{
+  "experiment": "dora_honor_kan_probe_20261226_120842",
+  "tenhou_raw_dir": "/data/LLM_Mahjong/data/tenhou/raw",
+  "tenhou_out_json": "/data/LLM_Mahjong/experiments/probes/dora_honor_kan_probe_20261226_120842/tenhou_human.json",
+  "a_256m": "/data/LLM_Mahjong/experiments/exp124s2_S2/games_256000000.pt",
+  "a_192m": "/data/LLM_Mahjong/experiments/exp124_A_p2/games_192000000.pt",
+  "b_bc49": "/data/LLM_Mahjong/experiments/_anchors_epoch6/bc49.pt",
+  "seed0": 300000000,
+  "prescreen_walls_target": 3200,
+  "prescreen_walls_max": 4800,
+  "min_triggered_a_opps": 400,
+  "determinism_check_walls": 20,
+  "n_workers": 6,
+  "out_json": "/data/LLM_Mahjong/experiments/probes/dora_honor_kan_probe_20261226_120842/results.json"
+}
