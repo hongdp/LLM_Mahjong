@@ -60,13 +60,36 @@ def effective_cpus() -> int:
             continue
     return max(1, n)
 
+def _write_json_atomic(path, obj, indent=1):
+    """Write JSON atomically via temp file + os.replace so crashes never truncate logs."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=indent)
+    os.replace(tmp, path)
+
+
+def _ppo_terms_core(logits, v, acts, old_lp, adv, rets, clip_eps: float):
+    """Pure fp32 PPO loss + diagnostics terms (safe to torch.compile with dynamic=True)."""
+    logits = logits.float()
+    v = v.float()
+    logp = torch.log_softmax(logits, 1)
+    chosen = logp.gather(1, acts[:, None]).squeeze(1)
+    lr = chosen - old_lp
+    ratio = torch.exp(lr)
+    pg = -torch.min(ratio * adv, ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv).mean()
+    safe = torch.where(torch.isfinite(logp), logp, torch.zeros_like(logp))
+    ent = -(logp.exp() * safe).sum(1).mean()
+    vl = torch.nn.functional.mse_loss(v, rets)
+    kl = ((ratio - 1.0) - lr).mean()
+    return pg, vl, ent, kl
+
+
 def write_yaku_counts(exp_dir, games, since, cum):
     """yaku_counts.json: cumulative yaku census of the rollout games played in (since, games]."""
     from src.agents.dnn.style_stats import yaku_counts
-    tmp = f"{exp_dir}/yaku_counts.json.tmp"
-    with open(tmp, "w") as f:
-        json.dump({"games": games, "since": since, "counts": dict(sorted(yaku_counts(cum).items()))}, f, indent=1)
-    os.replace(tmp, f"{exp_dir}/yaku_counts.json")
+    _write_json_atomic(f"{exp_dir}/yaku_counts.json",
+                       {"games": games, "since": since, "counts": dict(sorted(yaku_counts(cum).items()))},
+                       indent=1)
 
 
 def main():
@@ -107,6 +130,23 @@ def main():
     ap.add_argument("--channels", type=int, default=64)
     ap.add_argument("--blocks", type=int, default=3)
     ap.add_argument("--batch", type=int, default=4096)
+    ap.add_argument("--grad_accum", type=int, default=1,
+                    help="microbatch gradient accumulation factor per optimizer step; splits each --batch "
+                         "into microbatches (e.g. batch=4096, grad_accum=2 runs 2x2048 to halve peak VRAM)")
+    ap.add_argument("--fused_adam", dest="fused_adam", action="store_true", default=True,
+                    help="use fused CUDA Adam kernel (default on when CUDA; cuts ~80 kernel launches/step to 1)")
+    ap.add_argument("--no_fused_adam", dest="fused_adam", action="store_false",
+                    help="disable fused CUDA Adam")
+    ap.add_argument("--uint8_pack", dest="uint8_pack", action="store_true", default=True,
+                    help="keep uint8 Rust episode planes in uint8 on GPU during pack and widen per minibatch "
+                         "(4x faster H2D, ~750MB less VRAM; passes uint8 directly if net._accepts_uint8_planes)")
+    ap.add_argument("--no_uint8_pack", dest="uint8_pack", action="store_false",
+                    help="eagerly widen packed planes to fp32 on GPU")
+    ap.add_argument("--compile_loss", dest="compile_loss", action="store_true", default=None,
+                    help="torch.compile the scalar PPO loss + log_softmax + entropy + MSE helper "
+                         "(default: on when --compile is set on CUDA)")
+    ap.add_argument("--no_compile_loss", dest="compile_loss", action="store_false",
+                    help="disable compiled PPO loss helper even when --compile is set")
     ap.add_argument("--league", default=None,
                     help="exp22: json list of {name, path} frozen PURE-lineage "
                          "opponents; a fraction of deals seats the learner "
@@ -144,6 +184,27 @@ def main():
                     help="exp113: bf16 autocast for Rust-rollout inference and the pre-update value pass "
                          "(log-softmax/sampling stay fp32; adds approxKL ~1e-4 vs the 1.4e-3 the BN "
                          "train/eval mismatch already contributes)")
+    ap.add_argument("--grad_noise_probe", type=str, default="",
+                    help="perf/batch study 2026-11-03: after the first pack, measure the gradient noise scale "
+                         "(McCandlish et al. 2018 B_simple) of the update loss at theta_old, write JSON to this "
+                         "path and exit without updating")
+    ap.add_argument("--stream_rollout", action="store_true",
+                    help="perf 2026-11-03: streaming actor-learner. A background actor (own thread, high-priority "
+                         "CUDA stream) keeps K games running and refreshes its weights after EVERY optimizer step; "
+                         "each trainer iteration consumes one chunk of --stream_chunk_games complete deal groups. "
+                         "Rust engine + 46-slot arch only; --ckpt_every counts chunks")
+    ap.add_argument("--stream_chunk_games", type=int, default=256)
+    ap.add_argument("--stream_block_games", type=int, default=65536,
+                    help="games per VecEnv block (shaping / schedule settings are read per block)")
+    ap.add_argument("--stream_queue", type=int, default=2, help="max chunks buffered ahead of the learner")
+    ap.add_argument("--async_rollout", action="store_true",
+                    help="perf 2026-11-03: collect iteration it+1 in a background thread (own CUDA stream, separate "
+                         "actor copy of the policy) while iteration it updates. The actor lags the learner by ONE "
+                         "update (PPO ratio vs the actor's logprobs); per-iteration schedules are read one "
+                         "iteration early. Rust engine + 46-slot arch only")
+    ap.add_argument("--m46_one_forward", action="store_true",
+                    help="perf 2026-11-03: the 46-slot riichi/kan follow-up reuses the first forward's raw logits "
+                         "(ConvFormer46 masks only at the output); one trunk pass per rollout round instead of two")
     ap.add_argument("--rollout_values", action="store_true",
                     help="exp124: take V(s) from the rollout's own forward (same weights, same bf16 autocast) "
                          "instead of a second full-batch value pass in the pack stage. 46-slot Rust path only")
@@ -217,6 +278,10 @@ def main():
                          "target_kl early stop. Pass a value only to "
                          "reproduce historical runs (old default: 5.0).")
     ap.add_argument("--drop_zero_return", action="store_true")
+    ap.add_argument("--loo_in_delta", action="store_true",
+                    help="exp133: subtract the replica leave-one-out baseline share b/n from every reward inside "
+                         "GAE's delta (r'_t = r_t - b/n), matching the baseline-subtracted value target; default "
+                         "keeps raw r_t in delta (b enters only the value target)")
     ap.add_argument("--gae_lambda", type=float, default=None,
                     help="Use GAE(lambda) advantages instead of Monte-Carlo "
                          "G - V(s). With a bootstrapped advantage, knowledge "
@@ -411,6 +476,8 @@ def main():
     args = ap.parse_args()
 
     from src.agents.dnn.action_space import space_of_arch
+    if args.grad_accum < 1:
+        raise SystemExit("--grad_accum must be >= 1")
     if args.tf32:
         torch.set_float32_matmul_precision("high")
     if args.entropy_schedule and args.entropy_auto:
@@ -528,7 +595,9 @@ def main():
     groups = [{"params": main_params, "lr": args.lr, "base_lr": args.lr}]
     if pb is not None and not args.posture_freeze:
         groups.append({"params": [pb], "lr": args.posture_lr, "base_lr": args.posture_lr})
-    opt = torch.optim.Adam(groups, lr=args.lr)
+    use_fused = bool(args.fused_adam and dev.type == "cuda"
+                     and "fused" in torch.optim.Adam.__init__.__code__.co_varnames)
+    opt = torch.optim.Adam(groups, lr=args.lr, **({"fused": True} if use_fused else {}))
     ocrit, oopt = None, None
     if args.oracle_critic != "none":
         if args.engine != "rust" or args.critic_feats != "none":
@@ -536,7 +605,8 @@ def main():
         from src.agents.dnn.oracle_critic import SeparateCritic, q_advantage, explained_variance
         ocrit = SeparateCritic(args.oracle_critic, args.oracle_channels, args.oracle_blocks,
                                blind=args.oracle_blind).to(dev)
-        oopt = torch.optim.Adam(ocrit.parameters(), lr=args.oracle_lr)
+        oopt = torch.optim.Adam(ocrit.parameters(), lr=args.oracle_lr,
+                                **({"fused": True} if use_fused else {}))
         print(f"🔮 separate oracle critic: mode={args.oracle_critic} blind={args.oracle_blind} "
               f"params={sum(q.numel() for q in ocrit.parameters())/1e6:.2f}M lr={args.oracle_lr} "
               f"epochs={args.oracle_epochs} warmup_iters={args.oracle_warmup_iters}", flush=True)
@@ -656,7 +726,8 @@ def main():
     else:
         save("games_0", 0)
     net.value_detach = bool(args.value_detach)
-    if (args.fast_trunk or args.compile) and type(net).__name__ in ("ConvFormer", "ConvFormer46"):
+    _is_cf = any(c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(net).__mro__)
+    if (args.fast_trunk or args.compile) and _is_cf:
         # bench 2026-10-31: math-preserving fast ConvFormer trunk (batched suit conv + SDPA + optional compile)
         from src.agents.dnn.fast_convformer import enable_fast_convformer
         enable_fast_convformer(net, compile=args.compile)
@@ -668,6 +739,25 @@ def main():
         enable_fast_trunk(net, compile=args.compile)
         print(f"🚀 fast trunk (channels-last GEMM){' + torch.compile (dynamic batch)' if args.compile else ''}"
               f"{'; bf16 rollout inference' if args.bf16_rollout else ''}", flush=True)
+    use_compile_loss = bool(args.compile_loss if args.compile_loss is not None else (args.compile and dev.type == "cuda"))
+    _clip_eps = float(args.clip_eps)
+    if use_compile_loss:
+        _ppo_terms_fn = torch.compile(_ppo_terms_core, dynamic=True)
+        if dev.type == "cuda":
+            _adim = int(getattr(net, "action_dim", 46))
+            _dl = torch.randn(4, _adim, device=dev, requires_grad=True)
+            _dv = torch.randn(4, device=dev, requires_grad=True)
+            _da = torch.zeros(4, dtype=torch.long, device=dev)
+            _do = torch.zeros(4, device=dev)
+            _dw = torch.ones(4, device=dev)
+            _p_, _v_, _e_, _k_ = _ppo_terms_fn(_dl, _dv, _da, _do, _dw, _dw, _clip_eps)
+            (_p_ + _v_ - _e_).backward()
+            del _dl, _dv, _da, _do, _dw, _p_, _v_, _e_, _k_
+        print("⚡ compiled PPO loss helper (dynamic=True)", flush=True)
+    else:
+        _ppo_terms_fn = _ppo_terms_core
+    _aspace = getattr(net, "action_space", None)
+    _is_m46_family = _aspace in ("mortal46", "mortal83")
     cfg = dict(channels=args.channels, blocks=args.blocks, arch=args.arch,
                temperature=args.temperature, gamma=args.gamma,
                games_per_worker=args.games_per_worker,
@@ -682,9 +772,83 @@ def main():
                action_space=space_of_arch(args.arch),
                cf_p=args.cf_p, cf_k=args.cf_k, cf_only_exposed=not args.cf_all,
                cf_branch_slots=(args.cf_slots or None),
-               rollout_values=bool(args.rollout_values))
-    if args.rollout_values and (args.engine != "rust" or getattr(net, "action_space", None) != "mortal46"):
-        raise SystemExit("--rollout_values is wired for --engine rust with a 46-slot arch only (exp124)")
+               rollout_values=bool(args.rollout_values), m46_one_forward=bool(args.m46_one_forward))
+    actor, _apairs, _aex, _astream, _pending = None, None, None, None, None
+    if args.async_rollout:
+        if args.engine != "rust" or not _is_m46_family or dev.type != "cuda":
+            raise SystemExit("--async_rollout needs --engine rust, a 46/83-slot arch and a CUDA device")
+        if args.dev_p > 0 or args.param_noise_kl > 0:
+            raise SystemExit("--async_rollout is exclusive with --dev_p / --param_noise_kl (per-iteration rollout state)")
+        import concurrent.futures as _cf
+        from types import SimpleNamespace as _NS
+        from src.agents.dnn.arch_zoo import ZOO as _AZ
+        actor = _AZ[args.arch][0]().to(dev)
+        if (args.fast_trunk or args.compile) and any(
+                c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(actor).__mro__):
+            from src.agents.dnn.fast_convformer import enable_fast_convformer as _efc
+            _efc(actor, compile=args.compile)
+        actor.eval()
+        _ln = dict(net.named_parameters()); _lb = dict(net.named_buffers())
+        _apairs = ([(p_, _ln[n_]) for n_, p_ in actor.named_parameters()]
+                   + [(b_, _lb[n_]) for n_, b_ in actor.named_buffers()])
+        _aex = _cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rollout")
+        _astream = torch.cuda.Stream(device=dev, priority=-1)   # rollout is the critical path: let its kernels jump the update queue
+
+        def _a_work(seeds_, cfg_, ready_):
+            with torch.cuda.stream(_astream):
+                _astream.wait_event(ready_)
+                t_ = time.time()
+                ep_, res_ = collect_rust(actor, len(seeds_), cfg_, args.workers, seeds_, device=args.train_device)
+                # collect_rust reports per-call diagnostics as function attributes; snapshot them in this
+                # thread before the next call overwrites them
+                view_ = _NS(**{k_: getattr(collect_rust, k_) for k_ in dir(collect_rust) if k_.startswith("last_")})
+                apply_group_baseline(ep_, args.gamma)
+                _astream.synchronize()
+                return ep_, res_, view_, time.time() - t_
+
+        def _a_submit(it_):
+            with torch.no_grad():                      # actor <- learner, on the learner's stream
+                for pa_, pl_ in _apairs:
+                    pa_.copy_(pl_)
+            ev_ = torch.cuda.Event(); ev_.record()
+            nd_ = max(1, args.games_per_iter // args.dup_k)
+            seeds_ = [6_000_000 + it_ * 9973 + d for d in range(nd_) for _ in range(args.dup_k)]
+            return _aex.submit(_a_work, seeds_, dict(cfg), ev_)
+        print("🔀 async rollout: actor lags the learner by one update (own thread + CUDA stream)", flush=True)
+    _stream, _mbox, _lparams = None, None, None
+    _srows, _slog_every = [], max(1, args.games_per_iter // max(1, args.stream_chunk_games))
+    if args.stream_rollout:
+        if args.async_rollout:
+            raise SystemExit("--stream_rollout and --async_rollout are exclusive")
+        if args.engine != "rust" or not _is_m46_family or dev.type != "cuda":
+            raise SystemExit("--stream_rollout needs --engine rust, a 46/83-slot arch and a CUDA device")
+        if args.dev_p > 0 or args.param_noise_kl > 0:
+            raise SystemExit("--stream_rollout is exclusive with --dev_p / --param_noise_kl")
+        from src.agents.dnn.arch_zoo import ZOO as _SZ
+        from src.agents.dnn.stream_rollout import StreamActor, WeightMailbox
+        _sactor = _SZ[args.arch][0]().to(dev)
+        if (args.fast_trunk or args.compile) and any(
+                c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(_sactor).__mro__):
+            from src.agents.dnn.fast_convformer import enable_fast_convformer as _efc2
+            _efc2(_sactor, compile=args.compile)
+        _sactor.eval()
+        _an = [n_ for n_, _ in _sactor.named_parameters()] + [n_ for n_, _ in _sactor.named_buffers()]
+        _ln2 = [n_ for n_, _ in net.named_parameters()] + [n_ for n_, _ in net.named_buffers()]
+        if _an != _ln2:
+            raise SystemExit("--stream_rollout: actor/learner parameter lists differ")
+        _lparams = list(net.parameters()) + list(net.buffers())
+        _mbox = WeightMailbox(_lparams)
+        _stream = StreamActor(_sactor, _mbox, lambda: dict(cfg), dup_k=args.dup_k, games_per_iter=args.games_per_iter,
+                              first_iter=start_games // args.games_per_iter + 1,
+                              k=max(1, args.games_per_worker) * max(1, args.workers),
+                              chunk_games=args.stream_chunk_games, block_games=args.stream_block_games,
+                              gamma=args.gamma, device=args.train_device, queue_size=args.stream_queue)
+        print(f"🌊 stream rollout: chunks of {args.stream_chunk_games} games, weights refreshed every optimizer step",
+              flush=True)
+        import faulthandler as _fh, signal as _sig
+        _fh.register(_sig.SIGUSR1, all_threads=True)    # `kill -USR1 <pid>` dumps every thread's stack
+    if args.rollout_values and (args.engine != "rust" or not _is_m46_family):
+        raise SystemExit("--rollout_values is wired for --engine rust with a 46/83-slot arch only (exp124)")
     shaping_sched = []
     if args.shaping_schedule:
         shaping_sched = sorted((int(g), float(c)) for g, c in (x.split(":") for x in args.shaping_schedule.split(",")))
@@ -815,11 +979,34 @@ def main():
             cfg["param_noise_mode"] = args.param_noise_mode
             cfg["param_noise_copies"] = args.param_noise_copies
             cfg["noise_diag"] = (it % max(args.noise_diag_every, 1) == 0)
-        if args.engine == "rust":
+        _cview, rollout_busy_s, _sstat = None, None, None
+        if _stream is not None:
+            if not _stream.is_alive():
+                import riichi_rs as _rr
+                _e0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, "v3r")
+                _p0, _s0 = _e0.observe()[:2]
+                _stream.warmup(_p0.shape[1] // 34, _s0.shape[1])     # compile the actor's graphs here, not in its thread
+                _stream.start()
+            _item = _stream.get()
+            episodes, results, _cview = _item["episodes"], _item["results"], _item["view"]
+            rollout_busy_s = _item["busy_s"]
+            _sstat = {"stale_at_start": _mbox.version - _item["ver_mean"], "ver_min_lag": _mbox.version - _item["ver_min"],
+                      "window": _item["window"]}
+        elif actor is not None:
+            if _pending is None:                       # first iteration of this process: no lag yet
+                import riichi_rs as _rr
+                from src.agents.dnn.stream_rollout import warmup_actor as _wa
+                _p0, _s0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, "v3r").observe()[:2]
+                _wa(actor, _astream, bool(args.bf16_rollout), _p0.shape[1] // 34, _s0.shape[1], dev)   # compile here, not in the worker
+                _pending = _a_submit(it)
+            episodes, results, _cview, rollout_busy_s = _pending.result()
+            _pending = _a_submit(it + 1)               # runs while this iteration packs and updates
+        elif args.engine == "rust":
             episodes, results = collect_rust(net, len(seeds), cfg, args.workers, seeds, device=args.train_device)
         else:
             episodes, results = collect_parallel(net, len(seeds), cfg, args.workers, seeds)
-        apply_group_baseline(episodes, args.gamma)
+        if actor is None and _stream is None:
+            apply_group_baseline(episodes, args.gamma)
         rollout_s = time.time() - t_roll0
         games += len(results)
 
@@ -841,8 +1028,22 @@ def main():
                              device=dev)
         else:
             # episodes ship planes as float16 (_package_game) or uint8 quantised by
-            # PLANE_Q (collect_rust); widen on the device either way
-            planes = widen_planes(torch.from_numpy(cat("planes")).to(dev))
+            # PLANE_Q (collect_rust); with --uint8_pack keep uint8 on GPU (~4x faster
+            # H2D & ~750MB less VRAM) and widen only the active minibatch slice
+            _p_raw = torch.from_numpy(cat("planes"))
+            if args.uint8_pack and _p_raw.dtype == torch.uint8:
+                planes = _p_raw.to(dev)
+            else:
+                planes = widen_planes(_p_raw.to(dev))
+        _net_u8 = bool(getattr(net, "_accepts_uint8_planes", False))
+
+        def _p_slice(idx):
+            sl = planes[idx]
+            return sl if (sl.dtype != torch.uint8 or _net_u8) else widen_planes(sl)
+
+        def _p_slice_fp(idx):
+            sl = planes[idx]
+            return widen_planes(sl) if sl.dtype == torch.uint8 else sl
         scal = torch.from_numpy(cat("scalars")).to(dev)
         mask = torch.from_numpy(cat("mask")).to(dev)
         acts = torch.from_numpy(cat("actions")).to(dev)
@@ -874,13 +1075,20 @@ def main():
         else:
             idx_keep = torch.arange(len(acts), device=dev)
         n_eff = len(idx_keep)
-        if n_eff < args.batch:
+        # stream chunks are small: split each into round(n_eff / batch) EQUAL minibatches (no dropped chunk, no
+        # tiny remainder step at full lr); the synchronous path keeps its original slicing
+        _mb = args.batch
+        if _stream is not None:
+            if n_eff == 0:
+                continue
+            _mb = -(-n_eff // max(1, int(round(n_eff / args.batch))))
+        elif n_eff < args.batch:
             continue
 
         pk("concat_h2d")
         with torch.no_grad():
             probe = idx_keep[torch.randperm(n_eff, device=dev)[:2048]]
-            lp0 = torch.log_softmax(_ffloor(net(planes[probe], scal[probe], mask[probe]), fold_floor_now), 1)
+            lp0 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
             s0 = torch.where(torch.isfinite(lp0), lp0, torch.zeros_like(lp0))
             ent_before = float(-(lp0.exp() * s0).sum(1).mean())
             # V(s) for the whole batch under the SAMPLING policy
@@ -889,7 +1097,7 @@ def main():
             if vals_roll is None or args.rollout_values_check:
                 with torch.autocast("cuda", torch.bfloat16, enabled=args.bf16_rollout and dev.type == "cuda"):
                     vals = torch.cat([
-                        net.forward_with_value(planes[i:i + 8192], scal[i:i + 8192],
+                        net.forward_with_value(_p_slice(slice(i, i + 8192)), scal[i:i + 8192],
                                                mask[i:i + 8192],
                                                cfeats=cfe[i:i + 8192] if use_cf else None)[1].float()
                         for i in range(0, len(acts), 8192)])
@@ -903,12 +1111,12 @@ def main():
         if ocrit is not None:
             with torch.no_grad():
                 ocrit.eval()
-                o_out = torch.cat([ocrit(planes[i:i + 8192], scal[i:i + 8192], ocf[i:i + 8192]).float()
+                o_out = torch.cat([ocrit(_p_slice_fp(slice(i, i + 8192)), scal[i:i + 8192], ocf[i:i + 8192]).float()
                                    for i in range(0, len(acts), 8192)])
                 if args.oracle_critic == "v":
                     o_pred = o_out
                 else:
-                    pol_logits = torch.cat([net(planes[i:i + 8192], scal[i:i + 8192], mask[i:i + 8192]).float()
+                    pol_logits = torch.cat([net(_p_slice(slice(i, i + 8192)), scal[i:i + 8192], mask[i:i + 8192]).float()
                                             for i in range(0, len(acts), 8192)])
                     o_qadv, o_vpi = q_advantage(o_out, pol_logits, mask, acts)
                     o_pred = o_out.gather(1, acts[:, None]).squeeze(1)
@@ -938,6 +1146,9 @@ def main():
             idx_c = idx.clamp(max=len(acts) - 1)
             rew_flat = torch.from_numpy(cat("rewards")).to(dev)
             R = torch.where(valid, rew_flat[idx_c], torch.zeros((), device=dev))
+            if args.loo_in_delta:
+                loo_d = torch.tensor([float(e.get("loo_d", 0.0)) for e in episodes], device=dev)
+                R = R - loo_d[:, None] * valid
             V = torch.where(valid, vals[idx_c], torch.zeros((), device=dev))
             valid_next = torch.cat([valid[:, 1:], torch.zeros_like(valid[:, :1])], 1)
             V_next = torch.cat([V[:, 1:], torch.zeros_like(V[:, :1])], 1) * valid_next   # terminal V := 0
@@ -985,95 +1196,209 @@ def main():
         net.train()
         t_upd0 = time.time()
         pack_s = t_upd0 - t_roll0 - rollout_s      # batch packing + value forward + GAE (perf 2026-09-09)
+        if args.grad_noise_probe:
+            # gradient noise scale at theta_old (ratio == 1, clip inactive): |G_b|^2 for small minibatches b vs
+            # the full-batch |G_N|^2 -> unbiased |G|^2 and tr(Sigma) (McCandlish et al. 2018, app. A), per loss part
+            _np = [(n_, p_) for n_, p_ in net.named_parameters() if p_.requires_grad]
+            params = [p_ for _, p_ in _np]
+            # trunk = everything except the value head and the 46-slot policy head (slot_*)
+            _tr = torch.cat([torch.full((p_.numel(),), not ("value" in n_ or "slot_" in n_), dtype=torch.bool)
+                             for n_, p_ in _np]).to(dev)
+
+            def _gvec(rows, part):
+                acc = None
+                for lo_ in range(0, len(rows), 4096):        # accumulate >4096 in chunks: the global-batch gradient
+                    sel_ = rows[lo_:lo_ + 4096]
+                    with torch.autocast("cuda", torch.bfloat16, enabled=args.amp_update and dev.type == "cuda"):
+                        lg_, v_ = net.forward_with_value(_p_slice(sel_), scal[sel_], mask[sel_])
+                    lp_ = torch.log_softmax(lg_.float(), 1)
+                    ch_ = lp_.gather(1, acts[sel_][:, None]).squeeze(1)
+                    r_ = torch.exp(ch_ - old_lp[sel_]); a_ = adv[sel_]
+                    pg_ = -torch.min(r_ * a_, r_.clamp(1 - args.clip_eps, 1 + args.clip_eps) * a_).mean()
+                    sf_ = torch.where(torch.isfinite(lp_), lp_, torch.zeros_like(lp_))
+                    en_ = -(lp_.exp() * sf_).sum(1).mean()
+                    vl_ = torch.nn.functional.mse_loss(v_.float(), rets[sel_])
+                    l_ = {"total": pg_ + args.value_coef * vl_ - ent_alpha * en_, "policy": pg_ - ent_alpha * en_,
+                          "value": args.value_coef * vl_}[part]
+                    g_ = torch.autograd.grad(l_ * (len(sel_) / len(rows)), params, allow_unused=True)
+                    g_ = torch.cat([(torch.zeros_like(p_) if x_ is None else x_).reshape(-1).float()
+                                    for x_, p_ in zip(g_, params)])     # policy-only: value head unused
+                    acc = g_ if acc is None else acc + g_
+                return acc
+            order_ = idx_keep[torch.randperm(n_eff, device=dev)]
+            out_ = {"games": games, "iter": it, "n_rows": int(n_eff), "rows_per_game": n_eff / max(len(results), 1),
+                    "clip_grad_norm": 1.0, "parts": {}}
+            for part in ("total", "policy", "value"):
+                GN = _gvec(order_, part); gn2 = float(GN.pow(2).sum())
+                g4 = _gvec(order_[:4096], part)
+                res_ = {"full_norm": gn2 ** 0.5, "full_norm_trunk": float(GN[_tr].norm()),
+                        "b4096_norm_trunk": float(g4[_tr].norm()), "b4096_norm_heads": float(g4[~_tr].norm()), "by_b": {}}
+                for b_ in (512, 1024, 2048, 4096, 8192, 16384):
+                    k_ = min(n_eff // b_, 24)
+                    sq = [float(_gvec(order_[j * b_:(j + 1) * b_], part).pow(2).sum()) for j in range(k_)]
+                    gb2 = float(np.mean(sq)); N_ = float(n_eff)
+                    G2 = (N_ * gn2 - b_ * gb2) / (N_ - b_)
+                    S_ = (gb2 - gn2) / (1.0 / b_ - 1.0 / N_)
+                    res_["by_b"][b_] = {"k": k_, "mean_norm": gb2 ** 0.5, "G2": G2, "trSigma": S_,
+                                        "B_simple": S_ / G2 if G2 > 0 else float("inf")}
+                out_["parts"][part] = res_
+                print(f"   noise probe [{part}] |G_N| {res_['full_norm']:.4f} trunk {res_['full_norm_trunk']:.4f} | b4096 trunk "
+                      f"{res_['b4096_norm_trunk']:.3f} heads {res_['b4096_norm_heads']:.3f} | " + "  ".join(
+                    f"b={b_}: |g| {r_['mean_norm']:.3f} Bs {r_['B_simple']:.0f}" for b_, r_ in res_["by_b"].items()), flush=True)
+            json.dump(out_, open(args.grad_noise_probe, "w"), indent=1)
+            print(f"   grad noise probe written to {args.grad_noise_probe}; exiting", flush=True)
+            sys.exit(0)
         stop, passes, kls, closs, vloss, hloss, bkls = False, 0, [], [], [], [], []
         ron_stats = {"exp": [], "samp": []}
         bkl_frac = []
         aloss, asep = [], []                  # exp69 aux waits BCE / positive-negative separation
+        _ga = args.grad_accum
         for ep in range(args.ppo_epochs):
             order = idx_keep[torch.randperm(n_eff, device=dev)]
-            pass_kl = []
-            for lo in range(0, n_eff, args.batch):
-                sel = order[lo:lo + args.batch]
-                with torch.autocast("cuda", torch.bfloat16,
-                                    enabled=args.amp_update and dev.type == "cuda"):
-                    logits, v = net.forward_with_value(
-                        planes[sel], scal[sel], mask[sel],
-                        cfeats=cfe[sel] if use_cf else None)
-                # ratio/KL/loss math stays fp32 regardless of amp_update —
-                # only the forward matmuls run in bf16 (bench: numerically
-                # safe, matches the rollout inference server's pattern)
-                logits, v = logits.float(), v.float()
-                logits = _ffloor(logits, fold_floor_now)         # exp105: same floored policy as the rollout
-                logp = torch.log_softmax(logits, 1)
-                chosen = logp.gather(1, acts[sel][:, None]).squeeze(1)
-                ratio = torch.exp(chosen - old_lp[sel])
-                a = adv[sel]
-                unclipped = ratio * a
-                clipped = ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps) * a
-                pg = -torch.min(unclipped, clipped).mean()
-                if ron_full is not None:
-                    # exp110 control variate: analytic all-action immediate-ron term minus its sampled counterpart
-                    cf_ = ron_full[sel] / adv_std_used
-                    exp_cost = (logp.exp() * cf_).sum(1)                                   # sum_a pi_theta(a|s) c(s,h,a)
-                    samp_cost = ratio * cf_.gather(1, acts[sel][:, None]).squeeze(1)       # ratio_t c(s,h,a_t)
-                    pg = pg + args.ron_term * (exp_cost - samp_cost).mean()                # maximise -(exp - samp)
-                    ron_stats["exp"].append(float(exp_cost.mean() * adv_std_used)); ron_stats["samp"].append(float(samp_cost.detach().mean() * adv_std_used))
-                safe = torch.where(torch.isfinite(logp), logp, torch.zeros_like(logp))
-                ent = -(logp.exp() * safe).sum(1).mean()
-                vl = torch.nn.functional.mse_loss(v, rets[sel])
+            ep_pg = torch.zeros((), device=dev)
+            ep_vl = torch.zeros((), device=dev)
+            ep_kl = torch.zeros((), device=dev)
+            ep_bkl = torch.zeros((), device=dev)
+            ep_bkl_frac = torch.zeros((), device=dev)
+            ep_hz = torch.zeros((), device=dev)
+            ep_aw = torch.zeros((), device=dev)
+            ep_ron_exp = torch.zeros((), device=dev)
+            ep_ron_samp = torch.zeros((), device=dev)
+            n_steps = n_bkl = n_bkl_frac = n_hz = n_aw = n_ron = 0
+            for lo in range(0, n_eff, _mb):
+                sel = order[lo:lo + _mb]
+                sel_len = len(sel)
+                micros = (sel,) if (_ga <= 1 or sel_len <= 1) else tuple(u for u in torch.tensor_split(sel, _ga) if len(u) > 0)
                 in_vwarm = (args.value_warmup and start_games == 0
                             and upd_total < args.value_warmup)
-                loss = (args.value_coef * vl if in_vwarm else
-                        pg + args.value_coef * vl - ent_alpha * ent)
-                if not in_vwarm and anchor is not None and args.bc_kl_coef > 0:
-                    with torch.no_grad():
-                        alogits, _ = anchor.forward_with_value(
-                            planes[sel], scal[sel], mask[sel],
-                            cfeats=cfe[sel] if use_cf else None)
-                        alogp = torch.log_softmax(alogits.float(), 1)
-                    # sanitize BEFORE the multiply: where() keeps the un-taken
-                    # branch in the graph, so (-inf)-(-inf)=nan on masked slots
-                    # poisons the BACKWARD even though the forward is finite
-                    fin = torch.isfinite(logp) & torch.isfinite(alogp)
-                    diff = torch.where(fin, logp - alogp, torch.zeros_like(logp))
-                    kl_rows = (logp.exp() * diff).sum(1)
-                    if args.bc_kl_mask:
-                        # scalars[4] = own riichi flag, [5:8] = opponents' (encoder v1/v3 layouts agree)
-                        sc_ = scal[sel]
-                        vs_r = (sc_[:, 5:8].amax(1) > 0.5) & (sc_[:, 4] < 0.5)
-                        rows_m = vs_r if args.bc_kl_mask == "riichi" else ~vs_r
-                        bc_kl = (kl_rows * rows_m).sum() / rows_m.sum().clamp(min=1)
-                        bkl_frac.append(float(rows_m.float().mean()))
+                opt.zero_grad(set_to_none=True)
+                for u in micros:
+                    w = len(u) / sel_len
+                    with torch.autocast("cuda", torch.bfloat16,
+                                        enabled=args.amp_update and dev.type == "cuda"):
+                        logits, v = net.forward_with_value(
+                            _p_slice(u), scal[u], mask[u],
+                            cfeats=cfe[u] if use_cf else None)
+                    # ratio/KL/loss math stays fp32 regardless of amp_update —
+                    # only the forward matmuls run in bf16 (bench: numerically
+                    # safe, matches the rollout inference server's pattern)
+                    fast_loss = (ron_full is None and args.fold_floor <= 0.0 and not in_vwarm)
+                    if fast_loss:
+                        pg, vl, ent, kl_t = _ppo_terms_fn(
+                            logits, v, acts[u], old_lp[u], adv[u], rets[u], _clip_eps)
+                        loss = pg + args.value_coef * vl - ent_alpha * ent
+                        if anchor is not None and args.bc_kl_coef > 0:
+                            logp = torch.log_softmax(logits.float(), 1)
+                            with torch.no_grad():
+                                alogits, _ = anchor.forward_with_value(
+                                    _p_slice_fp(u), scal[u], mask[u],
+                                    cfeats=cfe[u] if use_cf else None)
+                                alogp = torch.log_softmax(alogits.float(), 1)
+                            fin = torch.isfinite(logp) & torch.isfinite(alogp)
+                            diff = torch.where(fin, logp - alogp, torch.zeros_like(logp))
+                            kl_rows = (logp.exp() * diff).sum(1)
+                            if args.bc_kl_mask:
+                                sc_ = scal[u]
+                                vs_r = (sc_[:, 5:8].amax(1) > 0.5) & (sc_[:, 4] < 0.5)
+                                rows_m = vs_r if args.bc_kl_mask == "riichi" else ~vs_r
+                                bc_kl = (kl_rows * rows_m).sum() / rows_m.sum().clamp(min=1)
+                                ep_bkl_frac = ep_bkl_frac + rows_m.float().mean().detach() * w
+                                if u is micros[-1]:
+                                    n_bkl_frac += 1
+                            else:
+                                bc_kl = kl_rows.mean()
+                            loss = loss + args.bc_kl_coef * bc_kl
+                            ep_bkl = ep_bkl + bc_kl.detach() * w
+                            if u is micros[-1]:
+                                n_bkl += 1
                     else:
-                        bc_kl = kl_rows.mean()
-                    loss = loss + args.bc_kl_coef * bc_kl
-                    bkls.append(float(bc_kl.detach()))
-                if args.critic_feats == "hazard":
-                    # supervised channel: completion is settled fact, so this
-                    # loss is exempt from the on-policy/reuse constraints
-                    hz = torch.nn.functional.binary_cross_entropy_with_logits(
-                        net.hazard_head(cfe[sel]), hlab[sel])
-                    loss = loss + args.hazard_coef * hz
-                    hloss.append(hz.item())
-                if args.aux_waits_coef > 0:
-                    # exp69: supervised "read the river" channel — predict the
-                    # opponents' hidden waits (engine fact) from the public obs
-                    tgt = cfe[sel][:, 111:213]
-                    # waits are sparse (a few 1s in 102 slots): without a positive
-                    # weight the head collapses to all-zeros (smoke: BCE 0.01, sep 0)
-                    n_pos = tgt.sum().clamp(min=1.0)
-                    pw = ((tgt.numel() - n_pos) / n_pos).clamp(1.0, 50.0)
-                    with torch.autocast("cuda", enabled=False):
-                        alog = net.aux_waits_logits(planes[sel], scal[sel]).float()
-                        aw = torch.nn.functional.binary_cross_entropy_with_logits(alog, tgt, pos_weight=pw)
-                    loss = loss + args.aux_waits_coef * aw
-                    aloss.append(aw.item())
-                    with torch.no_grad():
-                        pr = torch.sigmoid(alog)
-                        pos, neg = tgt > 0.5, tgt <= 0.5
-                        if bool(pos.any()) and bool(neg.any()):
-                            asep.append(float(pr[pos].mean() - pr[neg].mean()))
-                opt.zero_grad(); loss.backward()
+                        logits, v = logits.float(), v.float()
+                        logits = _ffloor(logits, fold_floor_now)         # exp105: same floored policy as the rollout
+                        logp = torch.log_softmax(logits, 1)
+                        chosen = logp.gather(1, acts[u][:, None]).squeeze(1)
+                        lr_ = chosen - old_lp[u]
+                        ratio = torch.exp(lr_)
+                        a = adv[u]
+                        unclipped = ratio * a
+                        clipped = ratio.clamp(1 - args.clip_eps, 1 + args.clip_eps) * a
+                        pg = -torch.min(unclipped, clipped).mean()
+                        if ron_full is not None:
+                            # exp110 control variate: analytic all-action immediate-ron term minus its sampled counterpart
+                            cf_ = ron_full[u] / adv_std_used
+                            exp_cost = (logp.exp() * cf_).sum(1)                                   # sum_a pi_theta(a|s) c(s,h,a)
+                            samp_cost = ratio * cf_.gather(1, acts[u][:, None]).squeeze(1)         # ratio_t c(s,h,a_t)
+                            pg = pg + args.ron_term * (exp_cost - samp_cost).mean()                # maximise -(exp - samp)
+                            ep_ron_exp = ep_ron_exp + (exp_cost.mean().detach() * adv_std_used) * w
+                            ep_ron_samp = ep_ron_samp + (samp_cost.detach().mean() * adv_std_used) * w
+                            if u is micros[-1]:
+                                n_ron += 1
+                        safe = torch.where(torch.isfinite(logp), logp, torch.zeros_like(logp))
+                        ent = -(logp.exp() * safe).sum(1).mean()
+                        vl = torch.nn.functional.mse_loss(v, rets[u])
+                        kl_t = ((ratio - 1.0) - lr_).mean()
+                        loss = (args.value_coef * vl if in_vwarm else
+                                pg + args.value_coef * vl - ent_alpha * ent)
+                        if not in_vwarm and anchor is not None and args.bc_kl_coef > 0:
+                            with torch.no_grad():
+                                alogits, _ = anchor.forward_with_value(
+                                    _p_slice_fp(u), scal[u], mask[u],
+                                    cfeats=cfe[u] if use_cf else None)
+                                alogp = torch.log_softmax(alogits.float(), 1)
+                            # sanitize BEFORE the multiply: where() keeps the un-taken
+                            # branch in the graph, so (-inf)-(-inf)=nan on masked slots
+                            # poisons the BACKWARD even though the forward is finite
+                            fin = torch.isfinite(logp) & torch.isfinite(alogp)
+                            diff = torch.where(fin, logp - alogp, torch.zeros_like(logp))
+                            kl_rows = (logp.exp() * diff).sum(1)
+                            if args.bc_kl_mask:
+                                # scalars[4] = own riichi flag, [5:8] = opponents' (encoder v1/v3 layouts agree)
+                                sc_ = scal[u]
+                                vs_r = (sc_[:, 5:8].amax(1) > 0.5) & (sc_[:, 4] < 0.5)
+                                rows_m = vs_r if args.bc_kl_mask == "riichi" else ~vs_r
+                                bc_kl = (kl_rows * rows_m).sum() / rows_m.sum().clamp(min=1)
+                                ep_bkl_frac = ep_bkl_frac + rows_m.float().mean().detach() * w
+                                if u is micros[-1]:
+                                    n_bkl_frac += 1
+                            else:
+                                bc_kl = kl_rows.mean()
+                            loss = loss + args.bc_kl_coef * bc_kl
+                            ep_bkl = ep_bkl + bc_kl.detach() * w
+                            if u is micros[-1]:
+                                n_bkl += 1
+                    if args.critic_feats == "hazard":
+                        # supervised channel: completion is settled fact, so this
+                        # loss is exempt from the on-policy/reuse constraints
+                        hz = torch.nn.functional.binary_cross_entropy_with_logits(
+                            net.hazard_head(cfe[u]), hlab[u])
+                        loss = loss + args.hazard_coef * hz
+                        ep_hz = ep_hz + hz.detach() * w
+                        if u is micros[-1]:
+                            n_hz += 1
+                    if args.aux_waits_coef > 0:
+                        # exp69: supervised "read the river" channel — predict the
+                        # opponents' hidden waits (engine fact) from the public obs
+                        tgt = cfe[u][:, 111:213]
+                        # waits are sparse (a few 1s in 102 slots): without a positive
+                        # weight the head collapses to all-zeros (smoke: BCE 0.01, sep 0)
+                        n_pos = tgt.sum().clamp(min=1.0)
+                        pw = ((tgt.numel() - n_pos) / n_pos).clamp(1.0, 50.0)
+                        with torch.autocast("cuda", enabled=False):
+                            alog = net.aux_waits_logits(_p_slice(u), scal[u]).float()
+                            aw = torch.nn.functional.binary_cross_entropy_with_logits(alog, tgt, pos_weight=pw)
+                        loss = loss + args.aux_waits_coef * aw
+                        ep_aw = ep_aw + aw.detach() * w
+                        if u is micros[-1]:
+                            n_aw += 1
+                        with torch.no_grad():
+                            pr = torch.sigmoid(alog)
+                            pos, neg = tgt > 0.5, tgt <= 0.5
+                            if bool(pos.any()) and bool(neg.any()):
+                                asep.append(float(pr[pos].mean() - pr[neg].mean()))
+                    (loss * w if w != 1.0 else loss).backward()
+                    ep_pg = ep_pg + pg.detach() * w
+                    ep_vl = ep_vl + vl.detach() * w
+                    ep_kl = ep_kl + kl_t.detach() * w
+                n_steps += 1
                 if in_vwarm:
                     # value-only means value-HEAD-only: the head shares the
                     # trunk, and pure value gradients remodel it against the
@@ -1090,35 +1415,49 @@ def main():
                     for g in opt.param_groups:
                         g["lr"] = g.get("base_lr", args.lr) * scale
                 opt.step()
-                with torch.no_grad():
-                    lr_ = chosen - old_lp[sel]
-                    pass_kl.append(float(((lr_.exp() - 1) - lr_).mean()))
-                closs.append(pg.item()); vloss.append(vl.item())
+                if _mbox is not None:
+                    _mbox.publish(_lparams)             # stream: the actor picks these weights up next round
             passes += 1
-            kl = float(np.mean(pass_kl)); kls.append(kl)
+            # single host sync per epoch for all accumulated scalars
+            _den = max(n_steps, 1)
+            kl = float(ep_kl / _den); kls.append(kl)
+            closs.append(float(ep_pg / _den))
+            vloss.append(float(ep_vl / _den))
+            if n_bkl:
+                bkls.append(float(ep_bkl / n_bkl))
+            if n_bkl_frac:
+                bkl_frac.append(float(ep_bkl_frac / n_bkl_frac))
+            if n_hz:
+                hloss.append(float(ep_hz / n_hz))
+            if n_aw:
+                aloss.append(float(ep_aw / n_aw))
+            if n_ron:
+                ron_stats["exp"].append(float(ep_ron_exp / n_ron))
+                ron_stats["samp"].append(float(ep_ron_samp / n_ron))
             if kl > args.target_kl:
                 stop = True
             if stop:
                 break
 
         if ocrit is not None:
-            ocrit.train(); o_losses = []
+            ocrit.train()
+            o_loss_sum = torch.zeros((), device=dev); o_steps = 0
             for _ep in range(args.oracle_epochs):
                 order = idx_keep[torch.randperm(n_eff, device=dev)]
                 for lo in range(0, n_eff, args.oracle_batch):
                     sel = order[lo:lo + args.oracle_batch]
                     with torch.autocast("cuda", torch.bfloat16, enabled=args.amp_update and dev.type == "cuda"):
-                        out = ocrit(planes[sel], scal[sel], ocf[sel])
+                        out = ocrit(_p_slice_fp(sel), scal[sel], ocf[sel])
                     out = out.float()
                     pred = out if args.oracle_critic == "v" else out.gather(1, acts[sel][:, None]).squeeze(1)
                     oloss = torch.nn.functional.mse_loss(pred, rets[sel])
                     oopt.zero_grad(set_to_none=True); oloss.backward()
                     torch.nn.utils.clip_grad_norm_(ocrit.parameters(), 1.0); oopt.step()
-                    o_losses.append(oloss.item())
-            ocrit.eval(); o_stats["loss"] = float(np.mean(o_losses))
+                    o_loss_sum = o_loss_sum + oloss.detach(); o_steps += 1
+            ocrit.eval(); o_stats["loss"] = float(o_loss_sum / max(o_steps, 1))
         with torch.no_grad():
             net.eval()
-            lp1 = torch.log_softmax(_ffloor(net(planes[probe], scal[probe], mask[probe]), fold_floor_now), 1)
+            lp1 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
             s1 = torch.where(torch.isfinite(lp1), lp1, torch.zeros_like(lp1))
             ent_after = float(-(lp1.exp() * s1).sum(1).mean())
             fin01 = torch.isfinite(lp0) & torch.isfinite(lp1)
@@ -1156,7 +1495,7 @@ def main():
         # comes from the arena, where different policies actually meet.
         update_s = time.time() - t_upd0
         win = sum(1 for r in results if "荣和" in r or "自摸" in r) / max(len(results), 1)
-        collector = collect_rust if args.engine == "rust" else collect_parallel
+        collector = _cview if _cview is not None else (collect_rust if args.engine == "rust" else collect_parallel)
         hz = getattr(collector, "last_hanchan", None)
         if hz:
             with open(f"{exp_dir}/hanchan_stats.jsonl", "a") as f:
@@ -1174,6 +1513,12 @@ def main():
         el = time.time() - t0
         row = {"iter": it, "games": games, "wall_s": round(el, 1),
                "rollout_s": round(rollout_s, 1), "update_s": round(update_s, 1),
+               **({"rollout_busy_s": round(rollout_busy_s, 2)} if rollout_busy_s is not None else {}),
+               **({"stream/stale_at_start": round(_sstat["stale_at_start"], 2),
+                   "stream/stale_mean": round(_sstat["stale_at_start"] + (int(np.ceil(n_eff / _mb)) - 1) / 2, 2),
+                   "stream/stale_max": _sstat["ver_min_lag"] + int(np.ceil(n_eff / _mb)) - 1,
+                   "stream/steps": int(np.ceil(n_eff / _mb)), "stream/window_rounds": _sstat["window"]}
+                  if _sstat is not None else {}),
                "pack_s": round(pack_s, 2), "iter_s": round(iter_s, 2),
                **({"pack_parts": pk_parts, "pack_pre": round(pk_t[0] - t_roll0 - rollout_s, 3)} if args.profile_pack else {}),
                "pg_loss": float(np.mean(closs)), "value_loss": float(np.mean(vloss)),
@@ -1259,7 +1604,19 @@ def main():
         if aloss:
             row["aux_bce"] = float(np.mean(aloss))
             row["aux_sep"] = float(np.mean(asep)) if asep else 0.0
-        log.append(row)
+        _do_log = True
+        if _stream is not None:
+            # stream: one log row per games_per_iter games (numeric fields averaged over the chunks) -- logging
+            # every 64-game chunk made the json rewrite quadratic (158 -> 201 ms/iter over 6400 chunks)
+            _srows.append(row)
+            _do_log = len(_srows) >= _slog_every
+            if _do_log:
+                _num = [k_ for k_, v_ in row.items() if k_ not in ("iter", "games", "wall_s")
+                        and all(isinstance(r_.get(k_), (int, float)) and not isinstance(r_.get(k_), bool) for r_ in _srows)]
+                row = {**row, **{k_: float(np.mean([r_[k_] for r_ in _srows])) for k_ in _num}, "stream/chunks": len(_srows)}
+                _srows = []
+        if _do_log:
+            log.append(row)
         if args.kl_lr_target > 0:          # exp113: next iteration's lr from this iteration's clean probe KL
             if probe_kl > 1.5 * args.kl_lr_target:
                 lr_mult = max(lr_mult / 1.5, 0.01)
@@ -1267,32 +1624,33 @@ def main():
                 lr_mult = min(lr_mult * 1.5, 1.0)
             for g in opt.param_groups:
                 g["lr"] = g.get("base_lr", args.lr) * lr_mult
-        for k, v in row.items():
-            if k not in ("iter", "games", "wall_s") and isinstance(v, (int, float)):
-                writer.add_scalar(TB_TAG.get(k, k), float(v), games)
-        from src.agents.dnn.style_stats import summarize as _style_sum
-        _sty = getattr(collector, "last_style", None)
-        if _sty:
-            for k, v in _style_sum(_sty).items():
-                if k != "games":
-                    writer.add_scalar(f"style/{k}", float(v), games)
-            for k, v in _sty.items():
-                if k.startswith("yk:") or k in ("yakuman", "yakuman_units", "kazoe"):
-                    yaku_cum[k] = yaku_cum.get(k, 0) + int(v)
-            writer.add_scalar("yaku/yakuman_cum", yaku_cum.get("yakuman", 0), games)
-            writer.add_scalar("yaku/kazoe_cum", yaku_cum.get("kazoe", 0), games)
-            write_yaku_counts(exp_dir, games, yaku_since, yaku_cum)   # every logged iteration (a few KB; an
-                                                                      # it-modulo gate can miss stream log phases)
-        writer.add_scalar("games_per_sec",
-                          (games - start_games) / max(el, 1e-9), games)
-        writer.flush()
-        if it % 5 == 0 or it == 1:
-            print(f"[{it:4d}] games={games:7d} {el/60:6.1f}min "
-                  f"{(games-start_games)/max(el,1):5.1f}局/s pg={row['pg_loss']:+.4f} "
-                  f"H={ent_before:.3f}->{ent_after:.3f} win={win:.1%} "
-                  f"kl={row['approx_kl']:.4f} passes={passes} EV={ev:+.3f} "
-                  f"eff={n_eff}/{len(acts)}", flush=True)
-            json.dump(log, open(f"{exp_dir}/train_log.json", "w"), indent=1)
+        if _do_log:
+            for k, v in row.items():
+                if k not in ("iter", "games", "wall_s") and isinstance(v, (int, float)):
+                    writer.add_scalar(TB_TAG.get(k, k), float(v), games)
+            from src.agents.dnn.style_stats import summarize as _style_sum
+            _sty = getattr(collector, "last_style", None)
+            if _sty:
+                for k, v in _style_sum(_sty).items():
+                    if k != "games":
+                        writer.add_scalar(f"style/{k}", float(v), games)
+                for k, v in _sty.items():
+                    if k.startswith("yk:") or k in ("yakuman", "yakuman_units", "kazoe"):
+                        yaku_cum[k] = yaku_cum.get(k, 0) + int(v)
+                writer.add_scalar("yaku/yakuman_cum", yaku_cum.get("yakuman", 0), games)
+                writer.add_scalar("yaku/kazoe_cum", yaku_cum.get("kazoe", 0), games)
+                write_yaku_counts(exp_dir, games, yaku_since, yaku_cum)   # every logged iteration (a few KB; an
+                                                                          # it-modulo gate can miss stream log phases)
+            writer.add_scalar("games_per_sec",
+                              (games - start_games) / max(el, 1e-9), games)
+            writer.flush()
+            if it % 5 == 0 or it == 1 or _stream is not None:
+                print(f"[{it:4d}] games={games:7d} {el/60:6.1f}min "
+                      f"{(games-start_games)/max(el,1):5.1f}局/s pg={row['pg_loss']:+.4f} "
+                      f"H={ent_before:.3f}->{ent_after:.3f} win={win:.1%} "
+                      f"kl={row['approx_kl']:.4f} passes={passes} EV={ev:+.3f} "
+                      f"eff={n_eff}/{len(acts)}", flush=True)
+                _write_json_atomic(f"{exp_dir}/train_log.json", log, indent=1)
 
         if args.entropy_abort is not None and ent_after < args.entropy_abort:
             save("entropy_abort", games, it)
@@ -1310,7 +1668,11 @@ def main():
 
     save("games_final", games, it)
     write_yaku_counts(exp_dir, games, yaku_since, yaku_cum)
-    json.dump(log, open(f"{exp_dir}/train_log.json", "w"), indent=1)
+    _write_json_atomic(f"{exp_dir}/train_log.json", log, indent=1)
+    if _stream is not None:
+        _stream.stop(); _stream.join(timeout=30)
+    if _aex is not None:
+        _aex.shutdown(wait=True)                    # the speculative next rollout is discarded
     writer.close()
     print(f"✅ {games} games in {(time.time()-t0)/60:.1f} min -> {exp_dir}")
 
