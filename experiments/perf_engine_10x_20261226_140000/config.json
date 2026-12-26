@@ -1,0 +1,28 @@
+{
+  "experiment": "perf_engine_10x_20261226_140000",
+  "arches": [
+    ["convformer_m_v3r_m46", 4096, 1],
+    ["convformer_m_v3r_m83_b21", 4096, 1],
+    ["convformer_xl_v3r_m46", 4096, 2],
+    ["convformer_xl_v3r_m83_b21", 4096, 2]
+  ],
+  "modes": ["fast_sync", "async", "stream"],
+  "games_per_iter": 2048,
+  "dup_k": 8,
+  "games_per_worker": 1024,
+  "stream_chunk_games": 512,
+  "warmup_iters": 2,
+  "timed_iters": 5,
+  "trained_init_7": {
+    "lr": 3e-5,
+    "m_ckpt": "/data/LLM_Mahjong/experiments/exp124s2_S2/games_256000000.pt",
+    "xl_ckpt": "/data/LLM_Mahjong/experiments/exp125_XL/games_64000000.pt",
+    "configs": [
+      ["convformer_m_v3r_m46", "m_ckpt", 4096, 1, ["fast_sync", "async", "stream"]],
+      ["convformer_m_v3r_m83_b21", "m_ckpt", 4096, 1, ["async"]],
+      ["convformer_xl_v3r_m46", "xl_ckpt", 4096, 2, ["fast_sync", "async", "stream"]]
+    ]
+  },
+  "out_json": "/data/LLM_Mahjong/experiments/probes/perf_engine_10x_20261226_140000/results.json",
+  "results_corrected_json": "/data/LLM_Mahjong/experiments/probes/perf_engine_10x_20261226_140000/results_corrected.json"
+}

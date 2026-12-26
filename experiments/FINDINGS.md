@@ -1,5 +1,17 @@
 # 实验结果台账（FINDINGS）
 
+## 2026-12-26 训练引擎全栈优化与架构 v2（`perf_engine_10x_20261226_140000`）
+- **`[MEASURED]` 分支合并与核心部件**：5 条 `/swarm` 分支全部通过独立核验并零冲突合入（`4a61493` + 3 处微修，45/45 pytest 通过）：
+  - **Rust 引擎 (`kuikae-rust`)**：修复 Python/Rust 两端 `kuikae` 死胡同 bug（`engine_fingerprint` 故意变更 `3c6989db58d91b92 → 4ad20b5d55325e74`），引入 `NativeAction` + `encode_u8` + SoA 轨迹后，纯 Rust `VecEnv` `T=8` 达 **`5,112 g/s`**（`3.06×`，达 24 核上限的 `99%`）。
+  - **GPU 内核 (`gpu-kernels`)**：PyTorch 2.12 已将 `L=35` SDPA 路由至 Cutlass `64×64` FMHA；手写 Triton 融合 RelBias Attention 前+反向再快 `~2.1×`，纯 GEMM `suit_conv` 支撑单图 `torch.compile(dynamic=True)`（0 graph break）。动态 per-tensor FP8（`torch._scaled_mm`）因 `amax` + 双量化开销在 `D ≤ 288` 慢于 BF16，默认保持 `fp8=False`。
+  - **合并后 RTX 4080 端到端实测（稳态墙钟口径）**：
+    - 随机权重（`89.4–89.6 r/g`）：`M` `fast_sync 396.9` / `stream 430.3` / **`async 465.5 g/s`**（`1.33×` vs `350.8`）；`XL (ga=2)` `fast_sync 123.2` / `stream 131.3` / **`async 136.0 g/s`**（`1.17×` vs `116.1`）。
+    - **成熟权重（`61.7–64.2 r/g`）**：`M 256M` `fast_sync 330.3`（无尖峰迭代 `479–502`）/ `stream 533.3`（`8.70 GiB`）/ **`async 536.1 g/s`**（`7.24 GiB`, `1.42×` vs 旧 `378`）；`ConvFormer46v2`（`m83_b21`）从 `256M` 零缺键热启动 `async 553.5 g/s`（`7.16 GiB`，额外开销 `~0–5%`）；**`XL 64M (ga=2)` `fast_sync 174.7` / `stream 187.2`（`13.30 GiB`）/ `async 195.0 g/s`（`10.34 GiB`, `roll=0.00s`），超 §3B 预测（`183.7`）**。
+    - 耗时占比：`XL` `update` 占 **`94%`**（`9.86s/10.48s`），`M` 占 **`73%`**（`2.76s/3.80s`）⇒ 只加速 rollout 推理几乎不降训练总成本。
+- **`[PROJECTED]` 10× 降本路线（`docs/training_cost_10x_roadmap.md`）**：纯 BF16 工程 + `T=8` / `<11 GiB` 解封的受门控 Community 3090/4090 可立即把成本压到 **`~22–24%`（`4.1–4.5×`：`M $0.99` / `XL $3.26` per 10M）**；Secure 卡约 `1.6–2.1×`。
+- **`[ALGO / HYPOTHESIS]` 补足最后 `~2.2–2.5×` 至 `10×`**：需① 延迟缩放/融合 Ada FP8（`~1.15–1.28×`）与② 规则纯洁的 `S_algo` A/B（紧 KL `ppo_epochs=2`、`dup_k=4`、后期降 `value_coef` + 熵退火、`ConvFormer46v2`）。
+- **范围戳**：RTX 4080 16GB / Ryzen 9 3900X 24T、`PyTorch 2.12.0+cu130`、`riichi_rs 0.1.0` (`4ad20b5d55325e74`)、`workers=1, K=1024, dup_k=8, ppo_epochs=1`。失效条件 = 云端 CPU 慢于单核 ~500 g/s、未重编装入新 wheel、或 `S_algo`/FP8 在云端 A/B 判负。
+
 ## 2026-12-26 本机 $0 三件套诊断：暂缓无价值模型消融；`XL_64M` 信号最强且 `2048×2` 消除 OOM；宝牌字牌杠无探索不足
 - **优势估计与梯度噪声尺度**（`adv_gns_diag_20261226_120842`，`M` 32/112/192/256M + `XL` 64M，各 4×2,048 局 = 40,960 局）：
   - `V(s)` 在 GAE 中不改梯度方向（`cos_trunk(gae_v, loo_only) = 0.903–0.972`），但大幅降低方差（`M_32M` `loo_only` `B_s` 为 `gae_v` 的 **2.93×**、`M_112M` 1.67×、`XL_64M` 1.54×；在冠军平台 `M_256M` 上 `gae_v` 仍保有 `z=3.1`、`B_s=615k`，而 `loo_only`/`mc_v` 坍塌至 `z=0.1/0.0`）⇒ **暂缓 $14 `0→32M` 完全去 V（`loo_only`）消融**。

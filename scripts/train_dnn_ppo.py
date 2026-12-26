@@ -983,7 +983,8 @@ def main():
         if _stream is not None:
             if not _stream.is_alive():
                 import riichi_rs as _rr
-                _e0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, "v3r")
+                _ev_var = cfg.get("encoder_variant") or getattr(net, "encoder_variant", "v3r")
+                _e0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, _ev_var)
                 _p0, _s0 = _e0.observe()[:2]
                 _stream.warmup(_p0.shape[1] // 34, _s0.shape[1])     # compile the actor's graphs here, not in its thread
                 _stream.start()
@@ -996,7 +997,8 @@ def main():
             if _pending is None:                       # first iteration of this process: no lag yet
                 import riichi_rs as _rr
                 from src.agents.dnn.stream_rollout import warmup_actor as _wa
-                _p0, _s0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, "v3r").observe()[:2]
+                _ev_var = cfg.get("encoder_variant") or getattr(net, "encoder_variant", "v3r")
+                _p0, _s0 = _rr.VecEnv([1], 1, 0.995, False, 1.0, True, _ev_var).observe()[:2]
                 _wa(actor, _astream, bool(args.bf16_rollout), _p0.shape[1] // 34, _s0.shape[1], dev)   # compile here, not in the worker
                 _pending = _a_submit(it)
             episodes, results, _cview, rollout_busy_s = _pending.result()
@@ -1383,7 +1385,7 @@ def main():
                         n_pos = tgt.sum().clamp(min=1.0)
                         pw = ((tgt.numel() - n_pos) / n_pos).clamp(1.0, 50.0)
                         with torch.autocast("cuda", enabled=False):
-                            alog = net.aux_waits_logits(_p_slice(u), scal[u]).float()
+                            alog = net.aux_waits_logits(_p_slice_fp(u), scal[u]).float()
                             aw = torch.nn.functional.binary_cross_entropy_with_logits(alog, tgt, pos_weight=pw)
                         loss = loss + args.aux_waits_coef * aw
                         ep_aw = ep_aw + aw.detach() * w

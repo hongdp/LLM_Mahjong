@@ -126,6 +126,34 @@ Because rollout CPU time (`0.40 s` for 2,048 games with `kuikae-rust`) is **100%
 
 \* Assumes delayed-scaling / fused epilogue FP8 recovers `~1.30×` upd / `1.20×` inf on XL and `~1.15×` upd / `1.10×` inf on M (conservative vs raw `_scaled_mm` `1.49×` on XL FFN). **Note**: post-merge RTX 4080 actuals may exceed the conservative `1.05` contention estimate on XL (just as `rollout-trainer`'s measured `stream_rollout` beat `fast_sync` by `+9%`).
 
+### 3C. Post-Merge Combined RTX 4080 Verification `[MEASURED]` (`perf_engine_10x_20261226_140000`)
+
+Measured **after octopus-merging all 5 swarm branches** (`4a61493` + 3 merge nits) and rebuilding/installing optimized `riichi_rs 0.1.0` (`engine_fingerprint: 4ad20b5d55325e74`). All throughput numbers use exact steady-state wall-clock `(games[-1] - games[1]) / (wall_s[-1] - wall_s[1])` across `10,240` timed games (`workers=1, K=1024, dup_k=8, ppo_epochs=1`, `stream_chunk_games=512`, `45/45` pytest green).
+
+| Model | Workload (`rows/g`) | Mode | Measured `games/s` | Proj. §3B `games/s` | vs Proj. | `roll / pack / upd / itr` (per 2k) | `kl_avg` | Peak VRAM (`nvidia-smi`) |
+|---|---|---|---:|---:|---:|---|---:|---:|
+| `M (m46)` | rand (`89.4`) | `fast_sync` | `396.9` | `462.5` | `-14%` | `1.94 / 0.18 / 3.00 / 5.29s` | `0.00053` | — |
+| `M (m46)` | rand (`89.4`) | **`async`** | **`465.5`** | — | (`1.33×` vs `350.8`) | `0.34 / 0.29 / 3.62 / 4.39s` | `0.00137` | — |
+| `M (m46)` | rand (`89.4`) | `stream` | `430.3` | `497.9` | `-14%` | `0.88 / 0.41 / 3.22 / 4.74s` | `0.00041` | — |
+| `M (m83_b21)` | rand (`89.4–89.6`) | `fast_sync / async / stream` | `389.4 / 441.4 / 396.9` | — | `-1.9% / -5.2% / -7.8%` vs `m46` | — | `≤0.00139` | — |
+| `XL (m46, ga=2)` | rand (`89.5–89.6`) | `fast_sync / async / stream` | `123.2 / 136.0 / 131.3` | `133.5 / — / 131.6` | `-8% / +17% vs 116.1 / 0%` | `roll=0.00s` (async/stream) | `≤0.00311` | — |
+| `XL (m83_b21, ga=2)` | rand (`89.5–89.6`) | `fast_sync / async / stream` | `122.5 / 131.8 / 129.5` | — | `-0.6% / -3.1% / -1.4%` vs `m46` | `roll=0.00s` (async/stream) | `≤0.00276` | — |
+| **`M (m46)`** | **trained `256M` (`64.1`)** | `fast_sync` | `330.3`\* | `611.2` | compile spike | `3.70 / 0.27 / 2.12 / 7.83s` | `0.00035` | `6.68 GiB` |
+| **`M (m46)`** | **trained `256M` (`64.1`)** | **`async`** | **`536.1`**† | — | (`1.42×` vs `378`) | `0.72 / 0.25 / 2.76 / 3.80s` | `0.00131` | **`7.24 GiB`** |
+| **`M (m46)`** | **trained `256M` (`64.1`)** | `stream` | `533.3` | `686.3` | `-22%` | `0.86 / 0.40 / 2.44 / 3.84s` | `0.00051` | `8.70 GiB` |
+| **`M (m83_b21)`** | **warm-start `256M` (`64.2`)** | **`async`** | **`553.5`** | — | **0 fresh keys** | `0.76 / 0.26 / 2.60 / 3.67s` | `0.00094` | **`7.16 GiB`** |
+| **`XL (m46, ga=2)`** | **trained `64M` (`61.9`)** | `fast_sync` | `174.7` | `183.7` | `-5%` | `3.52 / 0.21 / 7.88 / 14.74s` | `0.00078` | `9.96 GiB` |
+| **`XL (m46, ga=2)`** | **trained `64M` (`62.1`)** | **`async`** | **`195.0`** | `183.7` | **`+6%`** | **`0.00 / 0.52 / 9.86 / 10.48s`** | `0.00211` | **`10.34 GiB`** |
+| **`XL (m46, ga=2)`** | **trained `64M` (`61.7`)** | `stream` | `187.2` | `183.3` | **`+2%`** | **`0.00 / 1.25 / 9.52 / 11.00s`** | `0.00307` | `13.30 GiB` |
+
+\* Clean `m46_fast_sync` iters 3–5 ran `4.08–4.28s` (`479–502 g/s`); iters 6–7 hit `roll=8.10s / 5.10s` `torch.compile` shape-guard recompile spikes (unwarmed `B=1`). † Clean `m46_async` iters ran `3.39–3.61s` (`567–604 g/s`).
+
+**Key takeaways from combined measurement**:
+- **`XL` exceeded §3B projections**: `195.0 g/s` (`async`, `10.34 GiB` `nvidia-smi` peak) and `187.2 g/s` (`stream`, `13.30 GiB`), with rollout 100% hidden (`0.00s`). **Because `update` consumes `94%` of `XL` wall-clock (`9.86s / 10.48s`) and `73%` of `M` wall-clock (`2.76s / 3.80s`), inference-only FP8 saves minimal training wall-clock** — full delayed-scaling / fused FP8 (`fwd+bwd`) is what captures the remaining kernel speedup.
+- **`M` landed `~20%` below the optimistic `686 g/s` ceiling** (still `1.42–1.46×` over `378 g/s` sync), due to GPU stream contention (`upd` `2.12s → 2.76s`), `m46_second_rate=1.15%` on trained policies (vs `0.004%` rand), and `4×` per-chunk `pack` overhead in `stream`.
+- **`ConvFormer46v2` (`m83_b21`) warm-starts cleanly from `exp124 @ 256M`** with zero missing/fresh keys and negligible runtime overhead (`~0–5%`).
+- **`async` vs `stream` at `K=1024, chunk=512`**: `async` wins slightly on throughput and saves `1.5–3.0 GiB` VRAM on RTX 4080, while `stream` cuts `M` `approx_kl` by `2.5×`.
+
 ---
 
 ## 4. Pillar 2 — Cloud Hardware `$/TFLOP` & Multi-vCPU Unlock (`S_hw`)

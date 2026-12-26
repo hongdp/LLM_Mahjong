@@ -859,3 +859,11 @@ exp124（bc49 同结构 ConvFormer46 纯血从零）32M 局读数 0.481，比 cn
 - 事实：exp124 的 288M / 320M 对 bc49 的成对半庄比 256M 高 +844 ± 265 / +674 ± 268 uma（同场配对，z 3.2 / 2.5），但对 256M 的直接头对头只有 +315 ± 201 / +60 ± 205；单局刻度间接 −0.46 ± 0.41 pp、直接 +0.18 ± 0.32 pp（`h2h_champion_exp124_20261113_094928`）。
 - 原因：对 bc49 的读数回答的是"谁更能赢 bc49"，含对手特异成分；多个检查点里挑读数最高的又叠加了事后挑选。
 - 规矩：易主 / 检查点排序只认候选对现役冠军的直接头对头（单局 + 半庄两个刻度）；对 bc49 的读数只用于"是否过 bc49 线"和纵向走势。判决里程碑的自动循环里同时挂这一项（`exp124s2_ops/h2h_loop.sh`）。
+
+## 2026-12-26 训练引擎全栈优化、`engine_fingerprint` 故意变更与新默认配方
+- **`engine_fingerprint()` 故意变更（`3c6989db58d91b92 → 4ad20b5d55325e74`）**：Python（`src/tasks/mahjong/table.py`）与 Rust（`rust/riichi_rs/src/table.rs`）同步修复了 `kuikae` 死胡同 bug（3 副露/2 副露/赤五 `0x`/`5x` 归一化）。**云端 pod 必须重编或随包投递新版 `riichi_rs` wheel**（含 `NativeAction`、`encode_u8`、`m46_first_mask` 与 `kuikae` 修复），否则新训练器与旧 wheel 不兼容或规则指纹错位。
+- **GPU 内核实测边界**：PyTorch `2.12` 已自动把 `L=35` SDPA 路由至 Cutlass `64×64` FMHA（并非慢路径 `MATH`）；自定义 Triton 融合 RelBias Attention（`convformer::relbias_attn_{fwd,bwd}`）在前+反向比 Cutlass 快 `~2.1×`。纯 GEMM `suit_conv` 消除了 cuDNN 隐式 GEMM 瓶颈并支撑单图 `torch.compile(dynamic=True)`（0 graph breaks）。
+- **Ada FP8 实测边界**：裸 `torch._scaled_mm` 在 XL FFN 上快 `1.49×`（`132` vs `88.6 TFLOPS`），但当前动态 per-tensor `amax` + 双量化开销在 `D ≤ 288` 下主导耗时，反慢于 BF16 ⇒ 默认保持 `fp8=False`，直至实现延迟缩放/融合 epilogue FP8。
+- **`fast_sync` 编译守卫抖动坑**：成熟权重 `M_256M` `fast_sync` 迭代 6–7 出现 `roll=8.10s / 5.10s`（清洁迭代 `1.70s`），系未预热 `B=1` 触发 `torch.compile` shape-guard 重编译；生产优先用 `--async_rollout` 或 `--stream_rollout`（均已预热），或为 sync 补齐 `B=1` 预热。
+- **新推荐默认 PPO 参数**：`--engine rust --workers 1 --games_per_worker 1024 --fast_trunk --compile --bf16_rollout --rollout_values --amp_update --m46_one_forward --fused_adam --uint8_pack --compile_loss`；`XL` 必加 `--grad_accum 2`（`nvidia-smi` 峰值 `10.34 GiB`，16/20/24 GB 卡通用）；重叠模式选 `--async_rollout`（4080 实测最快且显存更低）或 `--stream_rollout --stream_chunk_games 512`（更低 `approx_kl`）。
+- **`stream` 模式 `train_log.json` 解析坑**：`--stream_rollout --stream_chunk_games 512` 每行记录的是 `stream/chunks`（4 个 512 局块）的均值（`iter_s`、`n_raw`、`rollout_s` 均为单块值），直接用 `2048 / mean(iter_s)` 会把 `games/s` 虚标 `4×`！一律用稳态墙钟口径 `(games[-1] - games[1]) / (wall_s[-1] - wall_s[1])`，分相耗时与 `n_raw` 需乘 `stream/chunks` 才对应每 2,048 局。
