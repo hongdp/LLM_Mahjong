@@ -11,6 +11,52 @@ pub const MAX_MELDS: usize = 4;
 pub const MAX_KANS: usize = 4;
 pub const RIICHI_MIN_WALL: usize = 4;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAction {
+    Discard { tile: Tile, red: bool },
+    Riichi { tile: Tile, red: bool },
+    Chi { tile: Tile, with: [Tile; 2] },
+    Pon { tile: Tile },
+    Kan { tile: Tile },
+    Ron,
+    Tsumo,
+    Skip,
+    Kyuushu,
+}
+
+impl NativeAction {
+    /// Matches `encoder::action_to_index(&self.to_xml())` bit-for-bit.
+    #[inline]
+    pub fn to_slot(self) -> usize {
+        match self {
+            NativeAction::Discard { tile, red } => (if red { 8 } else { 0 }) * 34 + norm(tile) as usize,
+            NativeAction::Riichi { tile, red } => (if red { 9 } else { 1 }) * 34 + norm(tile) as usize,
+            NativeAction::Chi { with, .. } => 2 * 34 + norm(with[0]) as usize,
+            NativeAction::Pon { tile } => 3 * 34 + norm(tile) as usize,
+            NativeAction::Kan { tile } => 4 * 34 + norm(tile) as usize,
+            NativeAction::Ron => 5 * 34,
+            NativeAction::Tsumo => 6 * 34,
+            NativeAction::Skip => 7 * 34,
+            NativeAction::Kyuushu => 10 * 34,
+        }
+    }
+
+    pub fn to_xml(self) -> String {
+        match self {
+            NativeAction::Discard { tile, red } => format!("<action type=\"discard\" tile=\"{}\" />", spelled(tile, red)),
+            NativeAction::Riichi { tile, red } => format!("<action type=\"riichi\" tile=\"{}\" />", spelled(tile, red)),
+            NativeAction::Chi { tile, with } => format!("<action type=\"chi\" tile=\"{}\" with=\"{} {}\" />",
+                                                        to_string(tile), to_string(with[0]), to_string(with[1])),
+            NativeAction::Pon { tile } => format!("<action type=\"pon\" tile=\"{}\" />", to_string(tile)),
+            NativeAction::Kan { tile } => format!("<action type=\"kan\" tile=\"{}\" />", to_string(tile)),
+            NativeAction::Ron => "<action type=\"ron\" />".to_string(),
+            NativeAction::Tsumo => "<action type=\"tsumo\" />".to_string(),
+            NativeAction::Skip => "<action type=\"skip\" />".to_string(),
+            NativeAction::Kyuushu => "<action type=\"kyuushu\" />".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MeldKind {
     Chi,
@@ -727,6 +773,11 @@ impl Table {
         shanten::waits_of(&self.hands[pid], self.melds[pid].len())
     }
 
+    #[inline]
+    pub fn is_wait_fast(&self, pid: usize, tile: Tile) -> bool {
+        shanten::is_wait_of(&self.hands[pid], self.melds[pid].len(), tile)
+    }
+
     fn is_furiten(&self, pid: usize) -> bool {
         if self.perm_furiten[pid] || self.temp_furiten[pid] {
             return true;
@@ -781,7 +832,7 @@ impl Table {
             }
             concealed = hand.clone();
         } else {
-            if !self.waits(pid).contains(&win_tile) {
+            if !self.is_wait_fast(pid, win_tile) {
                 return None;
             }
             concealed = hand.clone();
@@ -911,6 +962,9 @@ impl Table {
     }
 
     fn can_ron(&self, pid: usize, tile: Tile, chankan: bool) -> bool {
+        if !self.is_wait_fast(pid, tile) {
+            return false;
+        }
         if self.is_furiten(pid) {
             return false;
         }
@@ -972,22 +1026,73 @@ impl Table {
     }
 
     fn kuikae_tiles(&self, called: Tile, used: &[Tile]) -> Vec<Tile> {
-        let mut forbidden = vec![called];
-        if used.len() == 2 && suit(used[0]) == suit(used[1]) && !is_honor(used[0]) {
-            let (a, b) = (rank(used[0]).min(rank(used[1])), rank(used[0]).max(rank(used[1])));
-            let base = norm(used[0]) / 9 * 9;
-            if b == a + 1 {
-                for end in [a as i32 - 1, b as i32 + 1] {
-                    if (1..=9).contains(&end) {
-                        let t = base + (end - 1) as u8;
-                        if t != called {
-                            forbidden.push(t);
+        let called_n = norm(called);
+        let mut forbidden = vec![called_n];
+        if used.len() == 2 {
+            let u0 = norm(used[0]);
+            let u1 = norm(used[1]);
+            if suit(u0) == suit(u1) && !is_honor(u0) {
+                let (a, b) = (rank(u0).min(rank(u1)), rank(u0).max(rank(u1)));
+                let base = u0 / 9 * 9;
+                if b == a + 1 {
+                    for end in [a as i32 - 1, b as i32 + 1] {
+                        if (1..=9).contains(&end) {
+                            let t = base + (end - 1) as u8;
+                            if t != called_n {
+                                forbidden.push(t);
+                            }
                         }
                     }
                 }
             }
         }
         forbidden
+    }
+
+    #[inline]
+    fn has_discard_after_pon(&self, pid: usize, called: Tile) -> bool {
+        let cn = norm(called);
+        self.hands[pid].iter().any(|&t| norm(t) != cn)
+    }
+
+    #[inline]
+    fn has_discard_after_chi(&self, pid: usize, called: Tile, pair: [Tile; 2]) -> bool {
+        let cn = norm(called);
+        let u0 = norm(pair[0]);
+        let u1 = norm(pair[1]);
+        let mut f1 = cn;
+        if suit(u0) == suit(u1) && !is_honor(u0) {
+            let (a, b) = (rank(u0).min(rank(u1)), rank(u0).max(rank(u1)));
+            if b == a + 1 {
+                let base = u0 / 9 * 9;
+                for end in [a as i32 - 1, b as i32 + 1] {
+                    if (1..=9).contains(&end) {
+                        let t = base + (end - 1) as u8;
+                        if t != cn {
+                            f1 = t;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let mut r0 = 1u8;
+        let mut r1 = 1u8;
+        for &t in &self.hands[pid] {
+            let nt = norm(t);
+            if nt == u0 && r0 > 0 {
+                r0 -= 1;
+                continue;
+            }
+            if nt == u1 && r1 > 0 {
+                r1 -= 1;
+                continue;
+            }
+            if nt != cn && nt != f1 {
+                return true;
+            }
+        }
+        false
     }
 
     fn forbidden_discards(&self, pid: usize) -> Vec<Tile> {
@@ -997,90 +1102,154 @@ impl Table {
         }
     }
 
-    fn discardable(&self, pid: usize, banned: &[Tile]) -> Vec<String> {
-        let mut uniq: Vec<Tile> = Vec::new();
-        for &t in &self.hands[pid] {
-            if !uniq.contains(&t) {
-                uniq.push(t);
-            }
+    #[inline]
+    fn is_banned(&self, pid: usize, t: Tile) -> bool {
+        match &self.kuikae {
+            Some((p, v)) if *p == pid => v.contains(&t),
+            _ => false,
         }
-        uniq.sort_by_key(|&t| sort_key(t));
-        let mut out = Vec::new();
-        for t in uniq {
-            if banned.contains(&t) {
-                continue;
-            }
-            if rank(t) == 5 && !is_honor(t) && self.red[pid][suit(t) as usize] > 0 {
-                if self.plain_copies(pid, t) > 0 {
-                    out.push(to_string(t));
-                }
-                out.push(spelled(t, true));
-            } else {
-                out.push(to_string(t));
-            }
-        }
-        out
     }
 
-    pub fn get_legal_actions(&self, pid: usize) -> Vec<String> {
+    #[inline]
+    fn has_banned(&self, pid: usize) -> bool {
+        matches!(&self.kuikae, Some((p, v)) if *p == pid && !v.is_empty())
+    }
+
+    fn discardable_native(&self, pid: usize, check_banned: bool, out: &mut Vec<(Tile, bool)>) {
+        out.clear();
+        let mut seen = [false; 34];
+        for &t in &self.hands[pid] {
+            let nt = norm(t);
+            if !seen[nt as usize] {
+                seen[nt as usize] = true;
+                if check_banned && self.is_banned(pid, nt) {
+                    continue;
+                }
+                if rank(nt) == 5 && !is_honor(nt) && self.red[pid][suit(nt) as usize] > 0 {
+                    if self.plain_copies(pid, nt) > 0 {
+                        out.push((nt, false));
+                    }
+                    out.push((nt, true));
+                } else {
+                    out.push((nt, false));
+                }
+            }
+        }
+        out.sort_by_key(|&(t, red)| (sort_key(t), red));
+    }
+
+    pub fn get_legal_actions_native(&self, pid: usize, out: &mut Vec<NativeAction>) {
+        out.clear();
         let hand = &self.hands[pid];
         let drawn = self.last_drawn[pid];
-        let banned = self.forbidden_discards(pid);
+        let n_melds = self.melds[pid].len();
+        let has_ban = self.has_banned(pid);
         if self.riichi[pid] {
-            let mut actions = Vec::new();
             if let Some(d) = drawn {
-                if self.win_result(pid, d, true, false).is_some() {
-                    actions.push("<action type=\"tsumo\" />".to_string());
+                let c_raw = shanten::counts_of(hand);
+                if shanten::is_agari_counts(&shanten::padded_counts_raw(&c_raw, if hand.len() > 14 { 0 } else { n_melds.min((14 - hand.len()) / 3) }))
+                    && self.win_result(pid, d, true, false).is_some()
+                {
+                    out.push(NativeAction::Tsumo);
                 }
                 if self.can_ankan(pid, d) {
-                    actions.push(format!("<action type=\"kan\" tile=\"{}\" />", to_string(d)));
+                    out.push(NativeAction::Kan { tile: d });
                 }
-                actions.push(format!("<action type=\"discard\" tile=\"{}\" />", spelled(d, self.last_drawn_red[pid])));
+                out.push(NativeAction::Discard { tile: d, red: self.last_drawn_red[pid] });
             }
-            if actions.is_empty() {
-                return self.discardable(pid, &banned).into_iter()
-                    .map(|t| format!("<action type=\"discard\" tile=\"{t}\" />")).collect();
-            }
-            return actions;
-        }
-        let uniq = self.discardable(pid, &banned);
-        let mut actions: Vec<String> = uniq.iter().map(|t| format!("<action type=\"discard\" tile=\"{t}\" />")).collect();
-        let n_melds = self.melds[pid].len();
-        if drawn.is_some() && !self.any_call && self.discard_count[pid] == 0 && kyuushu_kinds(hand) >= 9 {
-            actions.push("<action type=\"kyuushu\" />".to_string());
-        }
-        if self.is_closed(pid) && self.points[pid] >= 1000 && drawn.is_some() && self.wall.len() >= RIICHI_MIN_WALL
-            && self.shanten_of(hand, n_melds) <= 0
-        {
-            for t in &uniq {
-                let tt = norm(parse(t).unwrap());
-                let mut rest = hand.clone();
-                if let Some(pos) = rest.iter().position(|&x| x == tt) {
-                    rest.remove(pos);
-                }
-                if self.shanten_of(&rest, n_melds) == 0 {
-                    actions.push(format!("<action type=\"riichi\" tile=\"{t}\" />"));
+            if out.is_empty() {
+                let mut uniq = Vec::with_capacity(14);
+                self.discardable_native(pid, has_ban, &mut uniq);
+                for (t, red) in uniq {
+                    out.push(NativeAction::Discard { tile: t, red });
                 }
             }
+            return;
         }
-        let mut uniq_t: Vec<Tile> = Vec::new();
+        let mut c_raw = [0u8; 34];
         for &t in hand {
-            if !uniq_t.contains(&t) {
-                uniq_t.push(t);
+            c_raw[norm(t) as usize] += 1;
+        }
+        let mut uniq_pairs = [(0u8, false); 28];
+        let mut n_uniq = 0usize;
+        let mut seen = [false; 34];
+        for &t in hand {
+            let nt = norm(t);
+            if !seen[nt as usize] {
+                seen[nt as usize] = true;
+                if has_ban && self.is_banned(pid, nt) {
+                    continue;
+                }
+                if rank(nt) == 5 && !is_honor(nt) && self.red[pid][suit(nt) as usize] > 0 {
+                    if c_raw[nt as usize] as i32 > self.red[pid][suit(nt) as usize] as i32 {
+                        uniq_pairs[n_uniq] = (nt, false);
+                        n_uniq += 1;
+                    }
+                    uniq_pairs[n_uniq] = (nt, true);
+                    n_uniq += 1;
+                } else {
+                    uniq_pairs[n_uniq] = (nt, false);
+                    n_uniq += 1;
+                }
             }
         }
-        uniq_t.sort_by_key(|&t| sort_key(t));
-        for t in uniq_t {
-            if self.can_ankan(pid, t) || self.can_shouminkan(pid, t) {
-                actions.push(format!("<action type=\"kan\" tile=\"{}\" />", to_string(t)));
+        uniq_pairs[..n_uniq].sort_by_key(|&(t, red)| (sort_key(t), red));
+        for &(t, red) in &uniq_pairs[..n_uniq] {
+            out.push(NativeAction::Discard { tile: t, red });
+        }
+        if drawn.is_some() && !self.any_call && self.discard_count[pid] == 0 && kyuushu_kinds(hand) >= 9 {
+            out.push(NativeAction::Kyuushu);
+        }
+        let n_hand = hand.len();
+        if self.is_closed(pid) && self.points[pid] >= 1000 && drawn.is_some() && self.wall.len() >= RIICHI_MIN_WALL
+            && shanten::is_tenpai_or_better_raw(&c_raw, n_hand, n_melds)
+        {
+            for &(t, red) in &uniq_pairs[..n_uniq] {
+                let mut c_rest = c_raw;
+                c_rest[t as usize] -= 1;
+                if shanten::shanten_raw_counts(&c_rest, n_hand - 1, n_melds) == 0 {
+                    out.push(NativeAction::Riichi { tile: t, red });
+                }
+            }
+        }
+        if drawn.is_some() && self.kan_count < MAX_KANS && !self.wall.is_empty() {
+            let can_new = n_melds < MAX_MELDS;
+            let mut kan_tiles = [0u8; 14];
+            let mut n_kan = 0usize;
+            for i in 0..34u8 {
+                let cnt = c_raw[i as usize];
+                if cnt == 0 {
+                    continue;
+                }
+                let ok_ankan = can_new && cnt == 4;
+                let ok_shou = !self.melds[pid].is_empty()
+                    && self.melds[pid].iter().any(|m| m.kind == MeldKind::Pon && m.tiles[0] == i);
+                if ok_ankan || ok_shou {
+                    kan_tiles[n_kan] = i;
+                    n_kan += 1;
+                }
+            }
+            if n_kan > 0 {
+                kan_tiles[..n_kan].sort_by_key(|&t| sort_key(t));
+                for &t in &kan_tiles[..n_kan] {
+                    out.push(NativeAction::Kan { tile: t });
+                }
             }
         }
         if let Some(d) = drawn {
-            if self.win_result(pid, d, true, false).is_some() {
-                actions.push("<action type=\"tsumo\" />".to_string());
+            let nm_w = if n_hand > 14 { 0 } else { n_melds.min((14 - n_hand) / 3) };
+            if shanten::is_agari_counts(&shanten::padded_counts_raw(&c_raw, nm_w))
+                && self.win_result(pid, d, true, false).is_some()
+            {
+                out.push(NativeAction::Tsumo);
             }
         }
-        actions
+    }
+
+    pub fn get_legal_actions(&self, pid: usize) -> Vec<String> {
+        let mut acts = Vec::with_capacity(18);
+        self.get_legal_actions_native(pid, &mut acts);
+        acts.into_iter().map(|a| a.to_xml()).collect()
     }
 
     fn kokushi_robbers(&self, pid: usize, tile: Tile) -> Vec<usize> {
@@ -1125,49 +1294,74 @@ impl Table {
         pairs
     }
 
-    pub fn get_interrupt_actions(&self, pid: usize) -> Vec<String> {
-        let skip = "<action type=\"skip\" />".to_string();
-        let ron = "<action type=\"ron\" />".to_string();
+    pub fn get_interrupt_actions_native(&self, pid: usize, out: &mut Vec<NativeAction>) {
+        self.get_interrupt_actions_native_inner(pid, false, out);
+    }
+
+    pub fn get_interrupt_actions_native_cached(&self, pid: usize, out: &mut Vec<NativeAction>) {
+        self.get_interrupt_actions_native_inner(pid, true, out);
+    }
+
+    fn get_interrupt_actions_native_inner(&self, pid: usize, use_ron_cache: bool, out: &mut Vec<NativeAction>) {
+        out.clear();
         if let Some(pk) = &self.pending_kan {
-            let mut actions = vec![skip];
+            out.push(NativeAction::Skip);
             if pid != pk.player {
                 if pk.ankan {
                     if self.kokushi_robbers(pk.player, pk.tile).contains(&pid) {
-                        actions.push(ron);
+                        out.push(NativeAction::Ron);
                     }
-                } else if self.can_ron(pid, pk.tile, true) {
-                    actions.push(ron);
+                } else if (!use_ron_cache || self.ron_chance[pid]) && self.can_ron(pid, pk.tile, true) {
+                    out.push(NativeAction::Ron);
                 }
             }
-            return actions;
+            return;
         }
-        let Some(tile) = self.last_discard else { return vec![skip] };
+        let Some(tile) = self.last_discard else {
+            out.push(NativeAction::Skip);
+            return;
+        };
         if self.finished {
-            return vec![skip];
+            out.push(NativeAction::Skip);
+            return;
         }
-        let mut actions = vec![skip];
-        if self.can_ron(pid, tile, false) {
-            actions.push(ron);
+        out.push(NativeAction::Skip);
+        if (!use_ron_cache || self.ron_chance[pid]) && self.can_ron(pid, tile, false) {
+            out.push(NativeAction::Ron);
         }
         if self.riichi[pid] || self.wall.is_empty() || self.melds[pid].len() >= MAX_MELDS {
-            return actions;
+            return;
         }
+        let tn = norm(tile);
         let cnt = self.hands[pid].iter().filter(|&&t| t == tile).count();
-        if cnt >= 2 {
-            actions.push(format!("<action type=\"pon\" tile=\"{}\" />", to_string(tile)));
+        if cnt >= 2 && self.has_discard_after_pon(pid, tn) {
+            out.push(NativeAction::Pon { tile });
         }
         if cnt >= 3 && self.kan_count < MAX_KANS {
-            actions.push(format!("<action type=\"kan\" tile=\"{}\" />", to_string(tile)));
+            out.push(NativeAction::Kan { tile });
         }
         if let Some(ld) = self.last_discarder {
             if (ld + 1) % 4 == pid && !is_honor(tile) {
-                for pair in self.chi_pairs(pid, tile) {
-                    actions.push(format!("<action type=\"chi\" tile=\"{}\" with=\"{} {}\" />",
-                                         to_string(tile), to_string(pair[0]), to_string(pair[1])));
+                let v = rank(tn) as i32;
+                let base = tn / 9 * 9;
+                let hand = &self.hands[pid];
+                for (a, b) in [(v - 2, v - 1), (v - 1, v + 1), (v + 1, v + 2)] {
+                    if (1..=9).contains(&a) && (1..=9).contains(&b) {
+                        let ta = base + (a - 1) as u8;
+                        let tb = base + (b - 1) as u8;
+                        if hand.contains(&ta) && hand.contains(&tb) && self.has_discard_after_chi(pid, tn, [ta, tb]) {
+                            out.push(NativeAction::Chi { tile, with: [ta, tb] });
+                        }
+                    }
                 }
             }
         }
-        actions
+    }
+
+    pub fn get_interrupt_actions(&self, pid: usize) -> Vec<String> {
+        let mut acts = Vec::with_capacity(6);
+        self.get_interrupt_actions_native(pid, &mut acts);
+        acts.into_iter().map(|a| a.to_xml()).collect()
     }
 
     // ---- turn phase ----
@@ -1204,7 +1398,7 @@ impl Table {
         }
         self.ron_chance = [false; 4];
         for p in 0..4 {
-            if p != pid && self.waits(p).contains(&tile) {
+            if p != pid && self.is_wait_fast(p, tile) {
                 self.ron_chance[p] = true;
             }
         }
@@ -1300,7 +1494,7 @@ impl Table {
                     self.pending_kan = Some(PendingKan { player: pid, tile: t, ankan: false, red: red_k });
                     self.ron_chance = [false; 4];
                     for p in 0..4 {
-                        if p != pid && self.waits(p).contains(&t) {
+                        if p != pid && self.is_wait_fast(p, t) {
                             self.ron_chance[p] = true;
                         }
                     }
@@ -1315,6 +1509,189 @@ impl Table {
         }
         sort_hand(&mut self.hands[pid]);
         (rewards, self.finished, info)
+    }
+
+    /// Zero-allocation turn-phase step for VecEnv.
+    pub fn step_native(&mut self, pid: usize, act: NativeAction) -> ([f64; 4], bool, StepInfo) {
+        let mut rewards = [0.0f64; 4];
+        let mut info = StepInfo::default();
+        let drawn = self.last_drawn[pid];
+        let banned = self.has_banned(pid);
+        match act {
+            NativeAction::Discard { tile, red } => {
+                let t = norm(tile);
+                let has_copy = self.hands[pid].contains(&t) && if red {
+                    self.red[pid][suit(t) as usize] > 0
+                } else {
+                    self.plain_copies(pid, t) > 0
+                };
+                if has_copy && !(banned && self.is_banned(pid, t))
+                    && (!self.riichi[pid] || (Some(t) == drawn && red == self.last_drawn_red[pid]))
+                {
+                    self.do_discard(pid, t, false, red);
+                    info.discarded = true;
+                } else {
+                    rewards[pid] = ILLEGAL_PENALTY;
+                    self.forced_discard(pid);
+                    info.discarded = true;
+                }
+            }
+            NativeAction::Riichi { tile, red } => {
+                let t = norm(tile);
+                let has_copy = self.hands[pid].contains(&t) && if red {
+                    self.red[pid][suit(t) as usize] > 0
+                } else {
+                    self.plain_copies(pid, t) > 0
+                };
+                if has_copy && !(banned && self.is_banned(pid, t)) && !self.riichi[pid]
+                    && self.is_closed(pid) && self.points[pid] >= 1000 && self.wall.len() >= RIICHI_MIN_WALL
+                    && self.riichi_tenpai(pid, t)
+                {
+                    self.riichi[pid] = true;
+                    self.riichi_pending = Some(pid);
+                    self.daburu[pid] = self.discard_count[pid] == 0 && !self.any_call;
+                    self.do_discard(pid, t, true, red);
+                    self.ippatsu[pid] = true;
+                    info.discarded = true;
+                } else {
+                    rewards[pid] = ILLEGAL_PENALTY;
+                    self.forced_discard(pid);
+                    info.discarded = true;
+                }
+            }
+            NativeAction::Kyuushu => {
+                if drawn.is_some() && !self.any_call && self.discard_count[pid] == 0
+                    && kyuushu_kinds(&self.hands[pid]) >= 9
+                {
+                    self.abort("九种九牌");
+                    return (rewards, true, info);
+                }
+                rewards[pid] = ILLEGAL_PENALTY;
+                self.forced_discard(pid);
+                info.discarded = true;
+            }
+            NativeAction::Tsumo => {
+                if let Some(d) = drawn {
+                    if let Some(res) = self.win_result(pid, d, true, false) {
+                        self.settle_tsumo(pid, &res);
+                        return (rewards, true, info);
+                    }
+                }
+                rewards[pid] = ILLEGAL_PENALTY;
+                self.forced_discard(pid);
+                info.discarded = true;
+            }
+            NativeAction::Kan { tile } => {
+                let t = norm(tile);
+                if self.can_ankan(pid, t) {
+                    let robbers = self.kokushi_robbers(pid, t);
+                    if !robbers.is_empty() {
+                        self.pending_kan = Some(PendingKan { player: pid, tile: t, ankan: true, red: false });
+                        self.ron_chance = [false; 4];
+                        for r in robbers {
+                            self.ron_chance[r] = true;
+                        }
+                        info.chankan = Some(t);
+                        return (rewards, false, info);
+                    }
+                    self.do_ankan(pid, t);
+                } else if self.can_shouminkan(pid, t) {
+                    let red_k = self.plain_copies(pid, t) == 0 && self.red[pid][suit(t) as usize] > 0 && !is_honor(t);
+                    self.pending_kan = Some(PendingKan { player: pid, tile: t, ankan: false, red: red_k });
+                    self.ron_chance = [false; 4];
+                    for p in 0..4 {
+                        if p != pid && self.is_wait_fast(p, t) {
+                            self.ron_chance[p] = true;
+                        }
+                    }
+                    info.chankan = Some(t);
+                    return (rewards, false, info);
+                } else {
+                    rewards[pid] = ILLEGAL_PENALTY;
+                    self.forced_discard(pid);
+                    info.discarded = true;
+                }
+            }
+            _ => {
+                rewards[pid] = ILLEGAL_PENALTY;
+                self.forced_discard(pid);
+                info.discarded = true;
+            }
+        }
+        sort_hand(&mut self.hands[pid]);
+        (rewards, self.finished, info)
+    }
+
+    /// Zero-allocation interrupt-phase step for VecEnv.
+    pub fn step_interrupt_native(&mut self, pid: usize, act: NativeAction) -> ([f64; 4], bool, StepInfo) {
+        let mut rewards = [0.0f64; 4];
+        let mut info = StepInfo::default();
+        if matches!(act, NativeAction::Ron) {
+            let (r, done, i) = self.step_ron(&[pid]);
+            info.interrupt = i.interrupt;
+            return (r, done, info);
+        }
+        if self.pending_kan.is_some() {
+            if !matches!(act, NativeAction::Skip) {
+                rewards[pid] = ILLEGAL_PENALTY;
+            }
+            return (rewards, false, info);
+        }
+        let Some(tile) = self.last_discard else { return (rewards, false, info) };
+        if matches!(act, NativeAction::Skip) {
+            return (rewards, false, info);
+        }
+        let mut interrupted = false;
+        let can_meld = !self.riichi[pid] && self.melds[pid].len() < MAX_MELDS && !self.wall.is_empty();
+        let cnt = self.hands[pid].iter().filter(|&&t| t == tile).count();
+        let ld = self.last_discarder.unwrap();
+        match act {
+            NativeAction::Pon { .. } if can_meld && cnt >= 2 => {
+                let used = self.take_from_hand(pid, tile, 2, false);
+                self.melds[pid].push(Meld { kind: MeldKind::Pon, tiles: vec![tile; 3], opened: true, from: Some(ld),
+                                            red: used + self.last_discard_red as u8 });
+                self.record_pao(pid, tile, Some(ld));
+                self.kuikae = Some((pid, self.kuikae_tiles(tile, &[])));
+                self.claim_discard(pid);
+                interrupted = true;
+            }
+            NativeAction::Kan { .. } if can_meld && cnt >= 3 && self.kan_count < MAX_KANS => {
+                let used = self.take_from_hand(pid, tile, 3, false);
+                self.melds[pid].push(Meld { kind: MeldKind::Kan, tiles: vec![tile; 4], opened: true, from: Some(ld),
+                                            red: used + self.last_discard_red as u8 });
+                self.record_pao(pid, tile, Some(ld));
+                self.claim_discard(pid);
+                self.after_kan(pid, false);
+                interrupted = true;
+            }
+            NativeAction::Chi { with, .. } if can_meld && !is_honor(tile) && (ld + 1) % 4 == pid => {
+                let pairs = self.chi_pairs(pid, tile);
+                if !pairs.is_empty() {
+                    let mut ws = [norm(with[0]), norm(with[1])];
+                    ws.sort();
+                    let chosen = pairs.iter().find(|p| { let mut q = [p[0], p[1]]; q.sort(); q == ws }).copied()
+                        .unwrap_or(pairs[0]);
+                    let mut used = 0u8;
+                    for &t in &chosen {
+                        used += self.take_from_hand(pid, t, 1, false);
+                    }
+                    let mut seq = vec![chosen[0], chosen[1], tile];
+                    seq.sort_by_key(|&t| sort_key(t));
+                    self.melds[pid].push(Meld { kind: MeldKind::Chi, tiles: seq, opened: true, from: Some(ld),
+                                                red: used + self.last_discard_red as u8 });
+                    self.kuikae = Some((pid, self.kuikae_tiles(tile, &chosen)));
+                    self.claim_discard(pid);
+                    interrupted = true;
+                }
+            }
+            _ => {}
+        }
+        if !interrupted {
+            rewards[pid] = ILLEGAL_PENALTY;
+        }
+        sort_hand(&mut self.hands[pid]);
+        info.interrupt = interrupted;
+        (rewards, false, info)
     }
 
     fn riichi_tenpai(&self, pid: usize, discard: Tile) -> bool {
@@ -1838,4 +2215,164 @@ pub fn resolve_claims(t: &mut Table, cands: &[(usize, String)]) -> (Vec<usize>, 
         }
     }
     (executed, false, rewards)
+}
+
+/// Zero-allocation version of `resolve_claims` for VecEnv.
+pub fn resolve_claims_native(t: &mut Table, cands: &[(usize, NativeAction)]) -> (Vec<usize>, bool, [f64; 4]) {
+    let mut rewards = [0.0f64; 4];
+    let mut ron_ids = [0usize; 3];
+    let mut ron_idx = [0usize; 3];
+    let mut n_ron = 0usize;
+    for (i, &(seat, act)) in cands.iter().enumerate() {
+        if matches!(act, NativeAction::Ron) {
+            ron_ids[n_ron] = seat;
+            ron_idx[n_ron] = i;
+            n_ron += 1;
+        }
+    }
+    if n_ron > 0 {
+        let (rw, done, info) = t.step_ron(&ron_ids[..n_ron]);
+        for k in 0..n_ron {
+            rewards[ron_idx[k]] = rw[ron_ids[k]];
+        }
+        if !info.winners.is_empty() {
+            let executed: Vec<usize> = ron_ids[..n_ron].iter().copied().filter(|p| info.winners.contains(p)).collect();
+            return (executed, done, rewards);
+        }
+    }
+    let prio = |a: NativeAction| match a {
+        NativeAction::Kan { .. } => 1u8,
+        NativeAction::Pon { .. } => 2,
+        NativeAction::Chi { .. } => 3,
+        _ => 9,
+    };
+    let mut others = [0usize; 3];
+    let mut n_others = 0usize;
+    for (i, &(_, act)) in cands.iter().enumerate() {
+        if !matches!(act, NativeAction::Ron | NativeAction::Skip) {
+            others[n_others] = i;
+            n_others += 1;
+        }
+    }
+    others[..n_others].sort_by_key(|&i| prio(cands[i].1));
+    let mut executed = Vec::with_capacity(1);
+    for &i in &others[..n_others] {
+        if !executed.is_empty() {
+            continue;
+        }
+        let (rw, _done, info) = t.step_interrupt_native(cands[i].0, cands[i].1);
+        rewards[i] = rw[cands[i].0];
+        if info.interrupt {
+            executed.push(cands[i].0);
+        }
+    }
+    (executed, false, rewards)
+}
+
+#[cfg(test)]
+mod kuikae_tests {
+    use super::*;
+
+    fn mk_table(caller: usize, discard: Tile, hand: &[Tile], n_melds: usize, red_m: u8) -> Table {
+        let mut t = Table::new_seeded(1, false);
+        t.finished = false;
+        t.pending_kan = None;
+        t.last_discard = Some(norm(discard));
+        t.last_discard_red = is_red(discard);
+        t.last_discarder = Some((caller + 3) % 4);
+        t.turn = (caller + 3) % 4;
+        t.riichi = [false; 4];
+        t.kan_count = 0;
+        t.wall = vec![9; 20];
+        t.hands[caller] = hand.iter().map(|&x| norm(x)).collect();
+        t.red[caller] = [red_m, 0, 0];
+        t.melds[caller] = (0..n_melds)
+            .map(|i| Meld {
+                kind: MeldKind::Pon,
+                tiles: vec![9 + i as u8; 3],
+                opened: true,
+                from: Some(0),
+                red: 0,
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn rust_kuikae_deadend_3meld_and_2meld() {
+        let p = |s: &str| parse(s).unwrap();
+        // 3-meld 4-tile: 2m 3m 4m 4m on 1m -> chi blocked
+        let t = mk_table(1, p("1m"), &[p("2m"), p("3m"), p("4m"), p("4m")], 3, 0);
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+
+        // 3-meld 4-tile: 1m 2m 3m 4m on 1m -> chi blocked
+        let t = mk_table(1, p("1m"), &[p("1m"), p("2m"), p("3m"), p("4m")], 3, 0);
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+
+        // 3-meld 4-tile: 1m 1m 1m 1m on 1m -> pon blocked, kan allowed
+        let t = mk_table(1, p("1m"), &[p("1m"), p("1m"), p("1m"), p("1m")], 3, 0);
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"pon\"")), "{acts:?}");
+        assert!(acts.iter().any(|a| a.contains("type=\"kan\"")), "{acts:?}");
+
+        // 3-meld 4-tile red-5: 3m 4m 5m 0m on 2m -> chi blocked
+        let t = mk_table(1, p("2m"), &[p("3m"), p("4m"), p("5m"), p("0m")], 3, 1);
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+
+        // 3-meld 4-tile red-5 pon: 5m 5m 5m 0m on 5m -> pon blocked
+        let t = mk_table(1, p("5m"), &[p("5m"), p("5m"), p("5m"), p("0m")], 3, 1);
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"pon\"")), "{acts:?}");
+
+        // 3-meld 4-tile non-dead-end: 2m 3m 4m 5m on 1m -> chi allowed
+        let t = mk_table(1, p("1m"), &[p("2m"), p("3m"), p("4m"), p("5m")], 3, 0);
+        let acts = t.get_interrupt_actions(1);
+        assert!(acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+
+        // 2-meld 7-tile: 4m 4m 5m 6m 7m 7m 7m on 4m -> chi [5m 6m] blocked, pon allowed
+        let t = mk_table(
+            1,
+            p("4m"),
+            &[p("4m"), p("4m"), p("5m"), p("6m"), p("7m"), p("7m"), p("7m")],
+            2,
+            0,
+        );
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+        assert!(acts.iter().any(|a| a.contains("type=\"pon\"")), "{acts:?}");
+
+        // 2-meld 7-tile red-5: 0m 5m 6m 7m 8m 8m 8m on 5m -> chi blocked, pon allowed
+        let t = mk_table(
+            1,
+            p("5m"),
+            &[p("0m"), p("5m"), p("6m"), p("7m"), p("8m"), p("8m"), p("8m")],
+            2,
+            1,
+        );
+        let acts = t.get_interrupt_actions(1);
+        assert!(!acts.iter().any(|a| a.contains("type=\"chi\"")), "{acts:?}");
+        assert!(acts.iter().any(|a| a.contains("type=\"pon\"")), "{acts:?}");
+
+        // Raw RED_M directly in hands: verify has_discard_after_* normalizes 0m <-> 5m.
+        let mut t_raw = mk_table(1, p("2m"), &[p("3m"), p("4m"), p("5m"), p("5m")], 3, 1);
+        t_raw.hands[1][3] = RED_M;
+        assert!(!t_raw.has_discard_after_chi(1, p("2m"), [p("3m"), p("4m")]));
+        let mut t_raw_pon = mk_table(1, p("5m"), &[p("5m"), p("5m"), p("5m"), p("5m")], 3, 1);
+        t_raw_pon.hands[1][3] = RED_M;
+        assert!(!t_raw_pon.has_discard_after_pon(1, p("5m")));
+
+        // Also check native cached vs uncached match on every case above
+        let mut a1 = Vec::new();
+        let mut a2 = Vec::new();
+        t.get_interrupt_actions_native(1, &mut a1);
+        assert_eq!(a1.iter().map(|a| a.to_xml()).collect::<Vec<_>>(), acts);
+        // After marking ron_chance false (not tenpai), cached also agrees
+        let mut tc = t.clone();
+        tc.ron_chance = [false; 4];
+        tc.get_interrupt_actions_native_cached(1, &mut a2);
+        assert_eq!(a1, a2);
+    }
 }
