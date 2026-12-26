@@ -1,5 +1,11 @@
 # 实验结果台账（FINDINGS）
 
+## 2026-12-26 档位 1 BF16 vs FP8 质量探针（`fp8_quality_tier1_20261226_144000`）：纯推理无损、严禁混精度、同精度 `FP8+FP8` 过线
+- **`[MEASURED]` 纯推理 `20,000` 牌山 T=0 2v2 复式（`pad16=100%` 真实 `_scaled_mm`）**：100 山 BF16 自对闸门 `0.5000 / 0%` 改动通过；`M_256M` **`0.50190 ± 0.00244`**（`+0.19 pp`, `KL=0.00084`, `argmax_flip=4.03%`）；`XL_64M` **`0.49775 ± 0.00221`**（`−0.23 pp`, `KL=0.00047`, `argmax_flip=3.38%`）⇒ **纯推理 FP8 质量无损**。
+- **`[MEASURED]` 混合精度（`FP8 rollout + BF16 update`）明确 FAIL**：跨精度 `old_logp`/`new_logp` 错位使稀有动作（`π_old < 0.01`）`mb0_clip` 飙至 **`5.67%`（`M`, `r_max=41.88`）/ `2.39%`（`XL`, `r_max=5.22`）**（对比 BF16 自检 `0.0000%`），并在 **`pg_only` 上造成严重系统性梯度偏差**（`M`: `cos_all=0.849, relL2=56.7%`, `z` 被失配偏置虚飙 `1.21→7.31`；`XL`: `cos_all=0.969, relL2=25.5%`）；反向混合（`bf16_roll/fp8_upd`）呈对称劣化（`0.853 / 0.967`）。叠加 `XL` update 占 94% 墙钟，**只改推理换 FP8 既伤信号又几乎不省时间**。
+- **`[MEASURED]` 同精度全量 `fp8_both` 全面恢复并过线**：`XL_64M` `ppo_full cos_all=0.9984, Bs=0.95×`、`pg_only cos_all=0.9938, cos_pol=0.9996, Bs=0.97×`；`M_256M` `ppo_full cos_all=0.9992, cos_pol=0.9953, Bs=1.02×`、`pg_only`（平台噪声 `z=1.21`）`cos_all=0.9706, cos_pol=0.9983, Bs=1.04×` ⇒ **绿灯推进延迟缩放/融合 Ada FP8，但必须始终保持 rollout 与 update 同精度成对运行**。
+- **范围戳**：动态 per-tensor `float8_e4m3fn` (`use_fast_accum=False`), `M_256M` & `XL_64M`, RTX 4080 `sm_89`, `PyTorch 2.12.0+cu130`。失效条件 = 延迟缩放滞后或 `use_fast_accum=True` 在长程 RL 中出现动态范围溢出或累积漂移（需云端 `0→32M` A/B 终审）。
+
 ## 2026-12-26 训练引擎全栈优化与架构 v2（`perf_engine_10x_20261226_140000`）
 - **`[MEASURED]` 分支合并与核心部件**：5 条 `/swarm` 分支全部通过独立核验并零冲突合入（`4a61493` + 3 处微修，45/45 pytest 通过）：
   - **Rust 引擎 (`kuikae-rust`)**：修复 Python/Rust 两端 `kuikae` 死胡同 bug（`engine_fingerprint` 故意变更 `3c6989db58d91b92 → 4ad20b5d55325e74`），引入 `NativeAction` + `encode_u8` + SoA 轨迹后，纯 Rust `VecEnv` `T=8` 达 **`5,112 g/s`**（`3.06×`，达 24 核上限的 `99%`）。

@@ -1,0 +1,40 @@
+{
+  "experiment": "fp8_quality_tier1_20261226_144000",
+  "checkpoints": {
+    "M_256M": {
+      "arch": "convformer_m_v3r_m46",
+      "path": "/data/LLM_Mahjong/experiments/exp124s2_S2/games_256000000.pt"
+    },
+    "XL_64M": {
+      "arch": "convformer_xl_v3r_m46",
+      "path": "/data/LLM_Mahjong/experiments/exp125_XL/games_64000000.pt"
+    }
+  },
+  "regime1_inference_dup": {
+    "determinism_gate_walls": 100,
+    "walls": 20000,
+    "seed0": 101112000,
+    "K": 1024,
+    "temperature": 0.0
+  },
+  "regime2_offline_and_mb0": {
+    "n_batches": 4,
+    "games_per_batch": 2048,
+    "dup_k": 8,
+    "K": 1024,
+    "seed0": 70000000,
+    "temperature": 1.0,
+    "gamma": 0.995,
+    "gae_lambda": 0.95,
+    "adv_clamp": 5.0,
+    "clip_eps": 0.2
+  },
+  "regime3_grad_and_bsimple": {
+    "microbatch": 2048,
+    "value_coef": 0.5,
+    "entropy_coef": 0.03,
+    "modes": ["bf16_both", "fp8_roll_bf16_upd", "fp8_both", "bf16_roll_fp8_upd"],
+    "losses": ["ppo_full", "pg_only"]
+  },
+  "out_json": "/data/LLM_Mahjong/experiments/probes/fp8_quality_tier1_20261226_144000/results.json"
+}
