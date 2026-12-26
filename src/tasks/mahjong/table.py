@@ -825,16 +825,37 @@ class PyMahjongTable(MahjongEngineAPI):
             return actions
 
         hand = self.hands[player_id]
-        if hand.count(tile) >= 2:
+        tile_n = norm_tile(tile)
+
+        def _has_discard_after(used: Sequence[str]) -> bool:
+            used_n = [norm_tile(t) for t in used]
+            forbidden = {tile_n}
+            if len(used_n) == 2 and used_n[0][-1] == used_n[1][-1] != 'z':
+                a, b = sorted(int(t[:-1]) for t in used_n)
+                suit = used_n[0][-1]
+                if b == a + 1:
+                    for end in (a - 1, b + 1):
+                        if 1 <= end <= 9 and f"{end}{suit}" != tile_n:
+                            forbidden.add(f"{end}{suit}")
+            rem: Dict[str, int] = {}
+            for t in hand:
+                nt = norm_tile(t)
+                rem[nt] = rem.get(nt, 0) + 1
+            for nt in used_n:
+                rem[nt] = rem.get(nt, 0) - 1
+            return any(cnt > 0 and t not in forbidden for t, cnt in rem.items())
+
+        if hand.count(tile) >= 2 and _has_discard_after((tile, tile)):
             actions.append(f'<action type="pon" tile="{tile}" />')
         if hand.count(tile) >= 3 and self.kan_count < self.MAX_KANS:
             actions.append(f'<action type="kan" tile="{tile}" />')
 
         if (self.last_discarder + 1) % 4 == player_id and tile[-1] != 'z':
             for pair in self._chi_pairs(player_id, tile):
-                actions.append(
-                    f'<action type="chi" tile="{tile}" with="{pair[0]} {pair[1]}" />'
-                )
+                if _has_discard_after(pair):
+                    actions.append(
+                        f'<action type="chi" tile="{tile}" with="{pair[0]} {pair[1]}" />'
+                    )
         return actions
 
     def _chi_pairs(self, player_id: int, tile: str) -> List[List[str]]:

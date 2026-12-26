@@ -299,6 +299,7 @@ def apply_group_baseline(episodes, gamma: float) -> None:
             m = (n - np.arange(n, dtype=np.float32))
             tail = m if gamma == 1.0 else (1 - gamma ** m) / (1 - gamma)
             episodes[i]["returns"] = rets - d * tail
+            episodes[i]["loo_d"] = float(d)      # per-step share b/n; --loo_in_delta subtracts it inside GAE's delta
 
 
 def _package_game(g, learner_seats, seed, cfg, cmode, league):

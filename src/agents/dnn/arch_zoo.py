@@ -19,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from src.agents.dnn.mortal_obs import MORTAL_V3_PLANES
-from src.agents.dnn.mortal_action import MORTAL_ACTION_DIM
+from src.agents.dnn.mortal_action import MORTAL_ACTION_DIM, MORTAL83_ACTION_DIM
 from src.agents.dnn.encoder import (ACTION_DIM, ACTION_TYPES, N_PLANES, N_PLANES_V3RG, N_SCALARS_V3G,
                                     N_PLANES_V1R, N_PLANES_V3R, N_PLANES_V3R2,
                                     N_PLANES_V2, N_PLANES_V3, N_SCALARS,
@@ -436,6 +436,17 @@ def _tile_buckets():
     return b
 
 
+def _tile_buckets_21():
+    """[35, 35] bucket ids: 0..19 identical to `_tile_buckets()`, plus bucket 20
+    for cross-suit same-rank suited pairs (e.g. 5m-5p, 3m-3s for sanshoku/toitoi)."""
+    b = _tile_buckets()
+    for i in range(27):
+        for j in range(27):
+            if i // 9 != j // 9 and i % 9 == j % 9:
+                b[i + 1, j + 1] = 20
+    return b
+
+
 class ConvFormer(TilesTransformer):
     """exp19 design: attention that concedes nothing to the CNN.
 
@@ -498,7 +509,7 @@ class ConvFormer46(ConvFormer):
                  in_scalars=N_SCALARS, encoder_variant="v1", critic_feat_dim=0):
         super().__init__(d, layers, heads, in_planes=in_planes,
                          in_scalars=in_scalars, encoder_variant=encoder_variant)
-        from src.agents.dnn.mortal_action import MORTAL_ACTION_DIM
+        from src.agents.dnn.mortal_action import MORTAL_ACTION_DIM, MORTAL83_ACTION_DIM
         self.action_space = "mortal46"
         self.action_dim = MORTAL_ACTION_DIM
         # exp67 oracle critic: privileged features enter the VALUE path only
@@ -545,6 +556,51 @@ class ConvFormer46(ConvFormer):
             g = torch.cat([g, self.value_cfeat_proj(cfeats.to(g.dtype))], dim=1)
         return (self._logits46(h).masked_fill(~mask, float("-inf")),
                 self.value_head(g).squeeze(-1))
+
+
+class ConvFormer46v2(ConvFormer46):
+    """ConvFormer46 with optional 21-bucket cross-suit same-rank attention bias
+    and independent step-2 riichi-discard head (83 slots = 46 + 37).
+
+    With `indep_riichi_head=True`, slots 46..82 are scored by dedicated
+    `slot_riichi_tile` / `slot_riichi_red` heads so step-2 riichi-declaration
+    discards no longer share ordering with plain/dama discards. Existing
+    `ConvFormer46` models and checkpoints stay untouched.
+    """
+
+    def __init__(self, d=160, layers=6, heads=5, in_planes=N_PLANES,
+                 in_scalars=N_SCALARS, encoder_variant="v1", critic_feat_dim=0,
+                 n_buckets=21, indep_riichi_head=True):
+        if n_buckets not in (20, 21):
+            raise ValueError(f"unsupported n_buckets={n_buckets}; expected 20 or 21")
+        super().__init__(d, layers, heads, in_planes=in_planes,
+                         in_scalars=in_scalars, encoder_variant=encoder_variant,
+                         critic_feat_dim=critic_feat_dim)
+        self.n_buckets = n_buckets
+        self.indep_riichi_head = bool(indep_riichi_head)
+        if n_buckets == 21:
+            for blk in self.blocks:
+                blk.bias = nn.Parameter(torch.zeros(heads, 21))
+            self.register_buffer("bucket", _tile_buckets_21(), persistent=False)
+        if self.indep_riichi_head:
+            self.action_space = "mortal83"
+            self.action_dim = MORTAL83_ACTION_DIM
+            self.slot_riichi_tile = nn.Linear(d, 1)
+            self.slot_riichi_red = nn.Linear(d, 1)
+            for m in (self.slot_riichi_tile, self.slot_riichi_red):
+                nn.init.zeros_(m.weight)
+                nn.init.zeros_(m.bias)
+
+    def _logits46(self, h):
+        base = super()._logits46(h)
+        if not self.indep_riichi_head:
+            return base
+        tiles = h[:, 1:, :]                                                          # [B,34,d]
+        return torch.cat([
+            base,                                                                    # 0..45
+            self.slot_riichi_tile(tiles).squeeze(-1),                                # 46..79
+            self.slot_riichi_red(tiles.index_select(1, self.red_idx)).squeeze(-1),   # 80..82
+        ], dim=1)
 
 
 # ----------------------------------------------------------------------
@@ -721,6 +777,32 @@ ZOO.update({
     "convformer_xl_v3r_m46": (lambda: ConvFormer46(
         288, 11, 9, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r"), False),
+    # ConvFormer46v2 ablations (isolate 21st bucket vs independent 83-slot riichi head)
+    "convformer_m_v3r_m46_b21": (lambda: ConvFormer46v2(
+        160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=False), False),
+    "convformer_m_v3r_m83": (lambda: ConvFormer46v2(
+        160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=20, indep_riichi_head=True), False),
+    # ConvFormer46v2 full (mortal83 + 21-bucket cross-suit same-rank bias) across all 6 sizes
+    "convformer_xs_v3r_m83_b21": (lambda: ConvFormer46v2(
+        96, 4, 3, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_s_v3r_m83_b21": (lambda: ConvFormer46v2(
+        128, 5, 4, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_m_v3r_m83_b21": (lambda: ConvFormer46v2(
+        160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_ml_v3r_m83_b21": (lambda: ConvFormer46v2(
+        192, 10, 6, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_l_v3r_m83_b21": (lambda: ConvFormer46v2(
+        256, 8, 8, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_xl_v3r_m83_b21": (lambda: ConvFormer46v2(
+        288, 11, 9, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
     # exp67: same trunk/head, value path additionally reads the 319-dim oracle
     # (hidden-state) features; policy keys load from any *_v3r_m46 checkpoint
     "convformer_m_v3r_m46_oc": (lambda: ConvFormer46(

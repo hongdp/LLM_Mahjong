@@ -260,11 +260,14 @@ def load_compatible(net: nn.Module, state: dict) -> list:
     namespaced under "value"/"hazard_head" (all of ours are).
     """
     model_sd = net.state_dict()
+    state = _seed_riichi_head(dict(state), model_sd)
     state = {k: _widen_legacy_head(k, v, model_sd[k]) if k in model_sd else v
              for k, v in state.items()}
     state = {k: _widen_scalar_input(k, v, model_sd[k]) if k in model_sd else v
              for k, v in state.items()}
     state = {k: _widen_plane_input(k, v, model_sd[k]) if k in model_sd else v
+             for k, v in state.items()}
+    state = {k: _widen_rel_bias(k, v, model_sd[k]) if k in model_sd else v
              for k, v in state.items()}
     state = {k: _widen_fold_head(k, v, model_sd[k]) if k in model_sd else v
              for k, v in state.items()}
@@ -279,6 +282,40 @@ def load_compatible(net: nn.Module, state: dict) -> list:
 
 
 FOLD_SLOT_INIT_BIAS = -6.0     # p(ENTER_FOLD) ~ e^-6 of the top logit at load: the loaded net plays like the v3r one
+
+
+_RIICHI_HEAD_COPY = (
+    ("slot_riichi_tile.weight", "slot_tile.weight"),
+    ("slot_riichi_tile.bias", "slot_tile.bias"),
+    ("slot_riichi_red.weight", "slot_red.weight"),
+    ("slot_riichi_red.bias", "slot_red.bias"),
+)
+
+
+def _seed_riichi_head(state: dict, model_sd: dict) -> dict:
+    """ConvFormer46v2 warm-start: copy slot_tile/slot_red into missing
+    slot_riichi_tile/slot_riichi_red keys so mortal46 -> mortal83 is
+    function-preserving at step 0."""
+    for dst, src in _RIICHI_HEAD_COPY:
+        if (dst in model_sd and dst not in state and src in state
+                and tuple(state[src].shape) == tuple(model_sd[dst].shape)):
+            state[dst] = state[src].clone()
+    return state
+
+
+def _widen_rel_bias(k: str, v, target):
+    """ConvFormer46v2 warm-start: widen blocks.*.bias from [H, 20] to [H, 21]
+    by copying generic cross-suit column 1 into bucket 20 (cross-suit same-rank),
+    preserving step-0 attention logits bit-for-bit."""
+    if (k.startswith("blocks.") and k.endswith(".bias")
+            and v.dim() == 2 and target.dim() == 2
+            and v.shape[0] == target.shape[0]
+            and v.shape[1] == 20 and target.shape[1] == 21):
+        out = torch.empty(target.shape, dtype=v.dtype, device=v.device)
+        out[:, :20] = v
+        out[:, 20] = v[:, 1]
+        return out
+    return v
 
 
 def _widen_fold_head(k: str, v, target):
