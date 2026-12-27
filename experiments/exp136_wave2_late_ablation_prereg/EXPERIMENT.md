@@ -49,6 +49,9 @@
   - `3xM_nomps`（`cpu_t=3/arm`）：**`sum_wall=1,478.0 g/s` / `sum_clean=1,474.2 g/s`**（`B1a 445.2`, `B1b 442.0`, `B2 590.8`, 峰值显存 `14.28 GiB`, `0` spikes, `B1a ent=[0.025,0.025]`, `B2 widened_msg=true`）。
   - `3xM_mps`：`1,070.8 g/s`（`19.17 GiB`），显著劣于 `nomps` ⇒ 弃用 MPS。
 - [2026-12-26 17:26 PST] **发射**：3 臂 BF16 `nomps`（`--cpu_threads 3/arm`, `expandable_segments:True`, `ckpt_every=1000`, pod 上零凭据）已启动，PID `8820/8821/8822`；实测 `19,606 / 24,564 MiB`、GPU `100%`。按 `B1a/B1b ≈ 445 g/s` 估总墙钟 `~19–20 h`（预计 `~$17.80`）。工作站 `pull_loop_exp136.sh`（PID `618503`）已写首个 `ok` 心跳；TensorBoard（PID `618209`, `:6006`）已挂 `_tb_qlearning/exp136_{B1a_ent_160-192M,B1b_vc01_160-192M,B2_m83b21_256-288M}_LIVE`。配置快照已落盘 `config_{B1a,B1b,B2}.json`。
+- [2026-12-26 17:45 PST] **稳态巡检告警（`19,648 MiB`, `359 W`, `2745 MHz`, GPU `100%`）**：
+  - 真实稳态总吞吐 **`949.7 g/s`**（非 5 迭代校准伪高的 `1,478 g/s`）：`B1a` **`351.6 g/s`**（`roll=0.0, busy=4.38–4.67, upd=4.7–5.4, kl=0.0154–0.0162, H=0.87–0.92, ent=0.025`）；`B1b` **`359.3 g/s`**（`roll=0.0, upd=4.7–5.4`, **`approx_kl` 飙至 `0.0335–0.0408` > `target_kl=0.03`**, `H=0.99–1.05`）；`B2` **`238.8 g/s`**（`roll_busy=8.43–8.53, roll_exposed=2.3–2.4, upd=5.6–5.9, kl=0.0011–0.0012`）。
+  - 修正预估：3 臂共 `96M` 局 ÷ `950 g/s` ≈ **`~28 h ≈ $25`**（仍远低于余额 `$144.91`，但超过 prereg `$16` 上限；`B1b` 高 KL 与 `B2` 慢速待 Plan Review 裁决是否调参或保留观察）。
 
 ## Results
 

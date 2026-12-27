@@ -58,6 +58,10 @@
 ## Progress
 - [2026-12-26 PST] 预注册创建，准备 Wave 0 校准脚本与 `repo.tgz`。
 - [2026-12-26 17:26 PST] **Wave 0-C 选型阻塞待决**：Community RTX 4090 库存变为 `NONE`；已批的 Community RTX 5000 Ada（`cuda>=12.8`, `$0.49/h`, 32 GB）当前仅 `vcpu>=4` 有货（`vcpu>=8` 与 `>=12` 均无货）；`vcpu>=8, cuda>=12.8` 现货替代为 `RTX 3090 Ti 24GB ($0.27/h)`、`RTX 5080 16GB ($0.39/h)`、`RTX PRO 5000 Blackwell 48GB ($0.82/h)`。同时已从 `exp136-w0-s` 回拉新 `riichi_rs` wheel（`558K`, `4ad20b5d55325e74`），后续 Wave 0-C/1 pod 可直接上传免编译。FP8 `FC_DEBUG` 在 `torch 2.8.0+cu128` 仍 `maxdiff=0.2118`（待查明原因或先跑 BF16）。
+- [2026-12-26 17:45 PST] **Wave 0-C 校准完成并删机（Community RTX 5000 Ada `h154o24czp73rl`, `$0.49/h`, 32 GB, 6 cgroup vCPU, `torch 2.8.0+cu128`）**：
+  - `BF16_GATE` PASS（`maxdiff=0.02937, max_dV=0.00586`）；`FP8_GATE`（`a6132bc` 已补齐 `%16` pad 与 Triton 对齐）仍 FAIL（`maxdiff=0.172, max_dV=0.02051, go_max=0.000664`, `rc=0`, 全 finite）⇒ 校准以 BF16 执行。
+  - `2xM_nomps` `376.6 g/s`（`12.76 GiB`）、`2xM_mps` **`471.4 g/s`**（`12.78 GiB`, `+25%`）、`3xM_mps` `441.1 g/s`（`19.15 GiB`）、`4xM_mps` `447.1 g/s`（`25.52 GiB`）⇒ 受限于 `576 GB/s` 带宽与 6 vCPU，2 臂即饱和在 `~450–471 g/s`（折合 **`$2.88/10M` 局**，反而贵于 Secure 4090 的 `950 g/s = $2.60/10M`！）。`WM+WXL` `287.8 g/s`（`17.60 GiB`），`WXL_ga1_solo` `163.2 g/s`（`14.18 GiB`）。
+  - 触发 `< 500 g/s` 淘汰门禁，**已 `delete-pod` 并确认 `404`**（耗时 ~15 min ≈ `$0.12`）。最新 `COMMUNITY cuda>=12.8 vcpu>=8` 现货：`RTX 4070 Ti 12GB ($0.19/h)`、`RTX 5080 16GB ($0.39/h)`。
 
 ## Results
 
