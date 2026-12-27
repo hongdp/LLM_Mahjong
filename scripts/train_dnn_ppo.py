@@ -471,6 +471,9 @@ def main():
                          "iteration; 0 = off). Combine with --reset_optimizer for a reset at the start too")
     ap.add_argument("--fp8", action="store_true",
                     help="Matched-precision delayed-scaling Ada FP8 (SM 8.9+) for ConvFormer46/v2 rollout + update")
+    ap.add_argument("--cpu_threads", type=int, default=0,
+                    help="Cap CPU thread budget (torch + RAYON_NUM_THREADS); 0 = auto effective_cpus(). "
+                         "Use when packing multiple training arms on one host/GPU.")
     ap.add_argument("--ckpt_every", type=int, default=25,
                     help="also snapshot every N iterations, so a restart "
                          "never loses more than that")
@@ -513,6 +516,9 @@ def main():
     # 8.2k deals/s once RAYON_NUM_THREADS matched the quota). RAYON_NUM_THREADS
     # must be set before riichi_rs builds its global pool (first VecEnv use).
     n_cpu = effective_cpus()
+    if args.cpu_threads and args.cpu_threads > 0:
+        n_cpu = min(n_cpu, int(args.cpu_threads))
+        os.environ["RAYON_NUM_THREADS"] = str(n_cpu)
     torch.set_num_threads(max(2, n_cpu // 3))
     os.environ.setdefault("RAYON_NUM_THREADS", str(n_cpu))
     print(f"🧵 cpus={n_cpu} (os.cpu_count={os.cpu_count()}) torch threads={torch.get_num_threads()} "

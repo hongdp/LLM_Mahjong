@@ -390,3 +390,30 @@ def test_fast_convformer_compat_v2():
         fast_l, fast_v = net.forward_with_value(planes, scalars, mask)
     assert torch.allclose(fast_l, ref_l, atol=1e-5)
     assert torch.allclose(fast_v, ref_v, atol=1e-5)
+
+
+def test_wide_shallow_arches_and_dispatch():
+    from src.agents.dnn.encoder import variant_of_arch
+
+    specs = {
+        "convformer_wm_v3r_m46": (256, 6, 8, 46, "mortal46", 20),
+        "convformer_wxl_v3r_m46": (384, 6, 12, 46, "mortal46", 20),
+        "convformer_wm_v3r_m83_b21": (256, 6, 8, 83, "mortal83", 21),
+        "convformer_wxl_v3r_m83_b21": (384, 6, 12, 83, "mortal83", 21),
+    }
+    for name, (d, layers, heads, dim, space, n_buckets) in specs.items():
+        net = ZOO[name][0]().eval()
+        assert variant_of_arch(name) == "v3r"
+        assert space_of_arch(name) == space
+        assert net.action_dim == dim
+        assert len(net.blocks) == layers
+        assert net.blocks[0].h == heads and net.blocks[0].dh == 32
+        assert net.blocks[0].qkv.in_features == d
+        assert net.blocks[0].bias.shape == (heads, n_buckets)
+        p = torch.randn(2, net.in_planes, 34)
+        s = torch.randn(2, 29)
+        m = torch.ones(2, dim, dtype=torch.bool)
+        with torch.no_grad():
+            lg, v = net.forward_with_value(p, s, m)
+        assert lg.shape == (2, dim) and v.shape == (2,)
+        assert torch.isfinite(lg).all() and torch.isfinite(v).all()

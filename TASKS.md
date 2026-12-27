@@ -6,6 +6,14 @@
 - **进行中/预注册**：`experiments/*_prereg/EXPERIMENT.md`
 - **教训与状态快照**：[SKILLS.md](SKILLS.md)；状态看 [README.md](README.md)「Current status」
 
+## 2026-12-26 批准路线图（Wave 0 → exp135 Wave 1 → exp136 Wave 2 → Wave 3 门控）
+- **永久架构硬规则**：新模型宽度 `D` 优先取 `128` 倍数（`128/256/384/512`，回退 `64`，避开 `160/288`），`dh ∈ {32, 64}`（`WXL 384×6` 实测 MFU `52.9%`，比同参 `XL 288×11` 快 `+27.2%` FP8 / `+36.3%` BF16）。
+- **实时云定价与库存（2026-12-26）**：Community RTX 4090 `$0.34/h`（`LOW`，仅纯从零）、Secure RTX 4090 24GB `$0.89/h`（`MEDIUM`，3×`M` FP8 优先）、Secure RTX 6000 Ada 48GB `$1.09/h`（`LOW`，兜底）。
+- **Wave 0（校准，`~$1–$2`）**：1× Community 4090 + 1× Secure 4090，核验新 `riichi_rs`（`4ad20b5d55325e74`）、PyTorch `2.8.0+cu128` BF16/FP8 `FC_DEBUG` 闸门、MPS、`2×M` / `WM+WXL` / `WXL ga=1` 及 Secure 3×`M` 共卡。
+- **Wave 1 — `exp135`（`0→32M` 纯血，`~$13–$16`，3× Community 4090 × 2 arm）**：Pod 1 `W1-C0`（M 对照+FP8）+ `W1-A1`（`m83_b21`）；Pod 2 `W1-A2`（`ppo_epochs=2, target_kl=0.015`）+ `W1-A3`（`dup_k=4`）；Pod 3 `W1-W1`（`WM 256×6`）+ `W1-W2`（`WXL 384×6`）。
+- **Wave 2 — `exp136`（`32M` 后期单变量续训，`~$9–$12`，Secure ONLY）**：1× Secure 4090（兜底 6000 Ada）3 臂共卡：`W2-B1a`（`160→192M` 熵退火）、`W2-B1b`（`160→192M` `value_coef=0.1`）、`W2-B2`（`256→288M` 热启动 `m83_b21`）。
+- **Wave 3（门控待批）**：赢家大长跑。**防忘备忘**：若赢家为 `WM`/`WXL` 或 `ppo_epochs=2`，`rollout_s=0.00s` 已全遮蔽，无需改 actor（富裕显存可改 `ga=1` 或并跑第 2 种子）；**仅当 Wave 3 单跑单种子 `M (160×6, ep=1)` 时**，启用 **2-actor → 1-learner**（先短测 `lag=2` KL）吃回 ~20–25% 墙钟。
+
 ## exp124 后续队列（2026-11-01 用户批准入队；第 1 项用户 11-01 晚改为门控 **64M 判决读数**（≥0.46 且 32→64M 斜率 ≥0 即发射，先到 64M），其余门控 192M；不自行发射）
 1. **ConvFormer-L 尺寸扫描**（用户 11-01 "同意进入队列"）：同 exp124 配方（纯血从零、46 槽头、lr 1e-4→3e-5 两段式），只放大主干（候选 256ch×8 块 / 192ch×10 块，≈5–8M 参数，对标 Mortal 10.8M 的量级），
    看结构红利是否随尺寸放大。前置：arch_zoo 增 `convformer_l_v3r_m46` 条目 + 本机吞吐基准（每局成本预计 2–3× M 版）+ 预注册；对照 = exp124 A 同里程碑曲线。

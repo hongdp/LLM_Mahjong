@@ -1,5 +1,11 @@
 # 实验结果台账（FINDINGS）
 
+## 2026-12-26 单卡双臂并行与 128-tile 宽浅架构（`bench_multiarm_and_wide_20261226_163500`）：多臂精确 `2.000×`，`WXL 384×6` MFU 破 `52.9%`
+- **`[MEASURED]` Part A（`2×M_256M`, `--fp8 --async_rollout --cpu_threads 12`, `expandable_segments:True`）**：单臂 `clean=524.6 g/s`（`5.46 GiB`）→ 双臂 no-MPS **`1,015.7 g/s`（`1.936×`, `10.68 GiB`）**、CUDA MPS **`1,049.3 g/s`（`2.000×`, `10.71 GiB`, `kl=0.0021`）**，零 OOM/spike；双臂 `fast_sync` 仅 `1.241×`（no-MPS）/ `1.763×`（MPS）。
+- **`[MEASURED]` Part B（宽浅 vs 深窄，rand-init `89.4 rows/g`，`0` spikes）**：`WM (256×6, 5.05M, ga=1)` FP8 **`309.5 g/s`**（MFU `38.6%`, `8.24 GiB`），参数为 `M` 的 `2.52×` 仅慢 `1.49×`；**`WXL (384×6, 11.26M, ga=2)` FP8 `183.5 g/s`（E2E MFU `52.9%`, upd `41.3%`, `6.87 GiB`, `roll=0.00s`）**，同参数量比 `XL (288×11, 11.37M)` 快 **`+27.2%`（vs FP8 `144.3`）/ `+36.3%`（vs BF16 `134.6`）** 且省 `1.28–3.04 GiB` 显存。
+- **`[MEASURED]` Part C（`inf@512 / trn@2048`）**：`fp8_all` 纯推理快 `1.40–1.66×`（`WXL 5.20 vs 7.59 ms`），但训练 `trn@2048` 相对 `proj_ffn2` 仅 `WM -1.7% / WXL +3.9% / XL +0.6%` ⇒ 训练默认继续保持 `fp8_layers="proj_ffn2"`。
+- **范围戳**：RTX 4080 16GB (`sm_89`), `PyTorch 2.12.0+cu130`, `K=1024 dup_k=8`, Part A `M_256M` / Part B rand-init。失效条件 = 云端 cgroup vCPU 限制使双臂 `< 1.5×`，或 `WXL 384×6` 在 Wave 1 同局数较 `XL 288×11` 掉点 `> 1 pp`。
+
 ## 2026-12-26 延迟缩放 Ada FP8（`bench_fp8_delayed_20261226_151500`）：`proj_ffn2` + 梯度尺度对齐通过验证，窄模型提速 `+2%–6%`、推理 `+19%–20%`
 - **`[MEASURED]` 根因诊断与修复（初版 `all4` → `proj_ffn2` 默认）**：① `blk.qkv` / `blk.ffn[0]` 在 `M_256M` 上对离群值与 fp32 `LayerNorm` 输出敏感且破坏融合，保留在 BF16、仅对 `proj + ffn2` 跑延迟缩放 FP8（`fp8_layers="proj_ffn2"`）在速度与精度上严格 Pareto 最优；② 补齐启动前 32 局中盘真实反向校准 + `ref_batch=_mb` 缩放置齐 `sgo`，彻底消除 `xl_m46_async_fp8` 周期 2 振荡（`approx_kl 0.00991 → 0.00306`）；③ 为 `fp8=False/True` 分离 Dynamo 代码对象并将 `probe` 包入 autocast。
 - **`[MEASURED]` Part 1 端到端（RTX 4080 成熟权重 vs BF16 基线）**：`XL stream (ga=2)` **`198.4 g/s`**（`+6.0%`, 0 spike, `12.12 GiB` vs `13.30`）、`XL async (ga=2)` `clean 199.3`（`+2.2%`, `9.94 GiB`）、`XL fast_sync` `clean 184.4`（`+5.6%`, `9.40 GiB`）、`M async` `clean 565.4`（`+5.5%`, `6.72 GiB`）、`M m83_b21 async` `clean 555.6`（`6.64 GiB`）。因 `D=160/288` 属显存带宽受限区，端到端增益温和（非 2×–4×）；更宽 `D=384` 待 `bench_multiarm_and_wide` 实测。

@@ -168,7 +168,32 @@ Pure-PyTorch Inductor-fusable delayed-scaling `float8_e4m3fn` (`use_fast_accum=F
 | **`XL stream (ga=2)`** | `187.2` | **`198.4`** (`196.6`, `0`) | **`+6.0%`** | `0.00307 → 0.00326` | **`13.30 → 12.12 GiB`** |
 
 - **Quality**: 20k dup `M 0.50172±0.00243` (`1,412 g/s`, **`+19%`** vs dynamic FP8), `XL 0.50333±0.00219` (`688 g/s`, **`+20%`**); `M ppo_full cos_all=0.9988` (`Bs 0.98×`), `XL ppo_full 0.9899` (`cos_pol 0.9992`, `Bs 0.89×`), `XL pg_only 0.9945` (`Bs 1.06×`).
-- **Honest Roofline note**: At `D=160/288`, models remain memory-bandwidth-bound on RTX 4080, so delayed FP8 yields a modest `+2%–6%` E2E gain (not the earlier optimistic `1.15–1.30×` fused-epilogue projection); **single-GPU dual-arm packing** and **wider `D=256/384` architectures** are being benchmarked in `bench_multiarm_and_wide_20261226_163500`.
+- **Honest Roofline note**: At `D=160/288`, models remain memory-bandwidth-bound on RTX 4080, so delayed FP8 yields a modest `+2%–6%` E2E gain (not the earlier optimistic `1.15–1.30×` fused-epilogue projection); **single-GPU dual-arm packing** and **wider `D=256/384` architectures** were then measured in `bench_multiarm_and_wide_20261226_163500` (§3E below).
+
+### 3E. Single-GPU Multi-Arm Packing & 128-Tile Wide-Shallow ConvFormer `[MEASURED]` (`bench_multiarm_and_wide_20261226_163500`)
+
+**Part A — Dual-arm packing (`M_256M`, `--fp8`, `expandable_segments:True`, `--cpu_threads 12`/arm, RTX 4080 16GB)**:
+
+| Config | `sum_wall_gps` | `sum_clean_gps` | Gain vs 1-arm (`clean`) | Peak VRAM | `approx_kl` |
+|---|---:|---:|---:|---:|---|
+| `1arm_async_fp8` | `401.6` | `524.6` | `1.000×` | `5.46 GiB` | `0.00294` |
+| `2arm_async_fp8_nomps` | **`1,000.7`** | `1,015.7` | **`1.936×`** | `10.68 GiB` | `0.00238 / 0.00182` |
+| `2arm_async_fp8_mps` | `912.6` | **`1,049.3`** | **`2.000×`** | `10.71 GiB` | `0.00211 / 0.00209` |
+| `2arm_fast_sync_fp8_nomps` | `629.0` | `651.1` | `1.241×` | `10.21 GiB` | `0.00086 / 0.00103` |
+| `2arm_fast_sync_fp8_mps` | `650.8` | `924.7` | `1.763×` | `10.27 GiB` | `0.00085 / 0.00088` |
+
+**Part B — Wide-shallow vs deep-narrow (`async`, rand-init `89.4 rows/g`, `0` spikes)** & **Part C (`inf@512 / trn@2048` ms)**:
+
+| Arch (`D×L, params, ga`) | BF16 `clean g/s` | FP8 `clean g/s` | E2E MFU (BF16→FP8) | Peak VRAM (BF16→FP8) | `rollout_s` (FP8) | Part C `trn@2048` (`bf16 / proj_ffn2 / all`) |
+|---|---:|---:|---:|---:|---:|---|
+| `M` (`160×6, 2.00M, ga=1`) | `455.1` | `460.6` (`+1.2%`) | `23.3% → 23.8%` | `6.51 → 5.57 GiB` | `0.47s` | — |
+| `WM` (`256×6, 5.05M, ga=1`) | `293.1` | **`309.5` (`+5.6%`)** | `37.5% → 38.6%` | `9.89 → 8.24 GiB` | `0.47s` | `51.88 / 50.48 / 51.35` |
+| `L` (`256×8, 6.63M, ga=2`) | `233.1` | `237.3` (`+1.8%`) | `39.6% → 40.1%` | `6.89 → 6.01 GiB` | `0.00s` | — |
+| **`WXL` (`384×6, 11.26M, ga=2`)** | `170.5` | **`183.5` (`+7.6%`)** | **`49.0% → 52.9%`** | **`8.09 → 6.87 GiB`** | `0.00s` | `95.30 / 89.03 / 85.68` |
+| `XL` (`288×11, 11.37M, ga=2`) | `134.6` | `144.3` (`+7.2%`) | `39.4% → 41.7%` | `9.91 → 8.15 GiB` | `0.00s` | `124.89 / 118.13 / 117.47` |
+
+- **Permanent architecture rule**: align new widths `D` to multiples of `128` (`128/256/384/512`; fallback `64`; avoid `128k+32` like `160/288`) with `dh ∈ {32, 64}`. `WXL (384×6)` beats equal-param `XL (288×11)` by **`+27.2%` (FP8) / `+36.3%` (BF16)** while cutting VRAM by `1.3–3.0 GiB`.
+- Keep **`fp8_layers="proj_ffn2"`** as training default (`fp8_all` adds only `-1.7%` to `+3.9%` on `trn@2048`).
 
 ---
 
@@ -237,15 +262,11 @@ Scaling ratios calibrated directly against empirical repo invoices (`RTX 3090 = 
 
 ---
 
-## 7. Prioritized Execution Queue (Post-Merge)
+## 7. Prioritized Execution Queue (Approved 2026-12-26)
 
-1. **Merge the 4 verified branches + apply `@verifier`'s 3 merge notes**:
-   - `src/agents/dnn/encoder.py:134`: strip `_b\d+$` before `_m\d+$` so `*_b21` resolves to `"v3r"`.
-   - `scripts/train_dnn_ppo.py` L985/999: remove hardcoded `"v3r"` in dummy `VecEnv` warmup.
-   - `scripts/train_dnn_ppo.py`: pass float slice to `aux_waits_logits` when `_accepts_uint8_planes` is True.
-   - Rebuild `riichi_rs` wheel cleanly after merge & run **one combined RTX 4080 end-to-end benchmark** (`M` & `XL`, sync vs stream) to replace Section 3B projections with measured numbers (`$0`).
-2. **Low-cost cloud probe (`~$0.50–$1.00`)**: 4-min real-training bench on **Secure RTX 4000 Ada (`$0.28/h`)**, **Secure RTX 6000 Ada (`$0.77/h`)**, and gated **Community RTX 3090 (`$0.22/h`) / 4090 (`$0.34/h`)**.
-3. **Re-launch `exp134` (`XL 64M → 192M`)** on **Secure RTX 6000 Ada** (or **Secure RTX 4000 Ada** if budget-constrained) with `--grad_accum=2 --uint8_pack` — **projected `~$87` total** on 6000 Ada (`1.95×` cheaper than original `$155+` estimate, zero OOM!).
-4. **Cheap `0→32M` `M` A/Bs on gated Community 3090 (`~$3.20` per 32M arm!)**: test `ppo_epochs=2`, `dup_k=4`, entropy anneal + partial `value_coef` down-weight, and `ConvFormer46v2` (`mortal83` + `b21`).
-5. **Completed (`bench_fp8_delayed_20261226_151500`)**: Pure-PyTorch Inductor-fusable delayed-scaling Ada FP8 (`--fp8`, default `fp8_layers="proj_ffn2"`) shipped and validated (`+2%–6%` E2E on narrow `D=160/288`, `+19–20%` pure inference, `0.4–1.2 GiB` VRAM saved). Further FP8 uplift requires wider `D >= 384` architectures or custom fused CUTLASS/TE backward kernels.
-6. **Update `docs/runpod_cost_and_ops.md`** with verified default SKUs & automated 5-gate Community launcher.
+1. **Wave 0 — Cloud Calibration (`~$1–$2`)**: 1× Community RTX 4090 (`$0.34/h`, pure-RL only) + 1× Secure RTX 4090 (`$0.89/h`, 24 GB `MEDIUM` stock; fallback Secure 6000 Ada `$1.09/h`, `LOW`). Verify new `riichi_rs` wheel (`4ad20b5d55325e74`), `FC_DEBUG` BF16 & FP8 gates on RunPod PyTorch `2.8.0+cu128`, CUDA MPS availability, `2×M` / `WM+WXL` / `WXL ga=1` packing, and 3-arm Secure `M` packing (`W2-B1a/B1b/B2`).
+2. **Wave 1 — `exp135` (`0 → 32M` Pure-RL Efficiency & 128-Tile Wide-Shallow, `~$13–$16`)**: 3× Community RTX 4090 × 2 arms/card (final Pod 3 packing locked by Wave 0): `W1-C0` (M control+FP8), `W1-A1` (`m83_b21`), `W1-A2` (`ppo_epochs=2, target_kl=0.015`), `W1-A3` (`dup_k=4`), `W1-W1` (`WM 256×6`), `W1-W2` (`WXL 384×6`).
+3. **Wave 2 — `exp136` (`32M` Late-Stage Single-Variable Continuations, `~$9–$12`)**: **Secure Cloud ONLY** (`1× Secure RTX 4090 $0.89/h` 3-arm packed; fallback `6000 Ada $1.09/h`): `W2-B1a` (`160→192M` entropy anneal), `W2-B1b` (`160→192M` `value_coef=0.1`), `W2-B2` (`256→288M` warm-start `m83_b21`).
+4. **Wave 3 — Full Winner Run (Gated on W0–W2, separate approval)**: Either winning `WXL 384×6` / `384×8` from-scratch (`~$40–55`) OR `exp134` continuation (`~$78+`). **Memo**: if Wave 3 winner is `WM`/`WXL` or `ppo_epochs=2`, `rollout_s` is already `0.00s` (use spare VRAM for `ga=1` or 2nd seed); **only if Wave 3 runs solo single-seed `M (160×6, ep=1)`**, implement 2-actor → 1-learner queue to capture the `~20–25%` exposed rollout speedup.
+5. **Completed local milestones**: `perf_engine_10x_20261226_140000`, `fp8_quality_tier1_20261226_144000`, `bench_fp8_delayed_20261226_151500` (`--fp8 proj_ffn2`), and `bench_multiarm_and_wide_20261226_163500` (`2.000×` multi-arm + `WXL 52.9%` MFU).
+6. **Follow-up**: Update `docs/runpod_cost_and_ops.md` with verified post-Wave-0 default SKUs & automated multi-arm launcher.

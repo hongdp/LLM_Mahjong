@@ -777,6 +777,13 @@ ZOO.update({
     "convformer_xl_v3r_m46": (lambda: ConvFormer46(
         288, 11, 9, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r"), False),
+    # Wide-shallow 128-tile-aligned ConvFormer46 rungs (dh=32, L=6)
+    "convformer_wm_v3r_m46": (lambda: ConvFormer46(
+        256, 6, 8, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
+    "convformer_wxl_v3r_m46": (lambda: ConvFormer46(
+        384, 6, 12, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r"), False),
     # ConvFormer46v2 ablations (isolate 21st bucket vs independent 83-slot riichi head)
     "convformer_m_v3r_m46_b21": (lambda: ConvFormer46v2(
         160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
@@ -802,6 +809,12 @@ ZOO.update({
         encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
     "convformer_xl_v3r_m83_b21": (lambda: ConvFormer46v2(
         288, 11, 9, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_wm_v3r_m83_b21": (lambda: ConvFormer46v2(
+        256, 6, 8, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
+        encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    "convformer_wxl_v3r_m83_b21": (lambda: ConvFormer46v2(
+        384, 6, 12, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
     # exp67: same trunk/head, value path additionally reads the 319-dim oracle
     # (hidden-state) features; policy keys load from any *_v3r_m46 checkpoint

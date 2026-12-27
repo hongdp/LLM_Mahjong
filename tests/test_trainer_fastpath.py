@@ -356,6 +356,23 @@ class TestTrainerCLISmoke(unittest.TestCase):
                 for r in rows:
                     self.assertTrue(np.isfinite(r["approx_kl"]) and r["approx_kl"] < 0.05)
 
+    def test_cli_cpu_threads_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            cmd = [
+                sys.executable, "scripts/train_dnn_ppo.py",
+                "--arch", "convformer_m_v3r_m46", "--engine", "rust",
+                "--workers", "1", "--games_per_worker", "32",
+                "--dup_k", "4", "--games_per_iter", "32", "--total_games", "32",
+                "--batch", "256", "--ppo_epochs", "1", "--cpu_threads", "4",
+                "--ckpt_every", "99999", "--exp_dir", d,
+            ]
+            env = dict(os.environ)
+            env["RAYON_NUM_THREADS"] = "24"
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            self.assertIn("cpus=4 ", proc.stdout)
+            self.assertIn("RAYON_NUM_THREADS=4", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
