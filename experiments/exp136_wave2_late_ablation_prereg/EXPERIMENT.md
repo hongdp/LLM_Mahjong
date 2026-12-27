@@ -1,0 +1,55 @@
+# exp136：Wave 2 — 后期单变量消融续训（`exp124 A 160→192M` 与 `256→288M m83_b21`）
+
+- **Date**: 2026-12-26 PST  **Status**: prereg（待 Wave 0 校准通过后发射）
+- **Git**: `8624efd`（本地 worktree `claude/rl-model-defense-learning-8fb5c0`；通过 `git archive HEAD` 投递，**不 `git push`**）
+- **Env**: **RunPod Secure Cloud ONLY**（严禁上 Community！）：优先 `1× Secure RTX 4090 24GB`（`$0.89/h`，库存 `MEDIUM`）3 臂共卡；若 Wave 0 显存/速度不达标，回退 `1× Secure RTX 6000 Ada 48GB`（`$1.09/h`，库存 `LOW`）。仅 `22/tcp`，pod 上零凭据。
+- **Approval**: 用户 2026-12-26 批准 Wave 0–2 预算（`~$24–$28`）
+- **Budget**: 预计 **`$9–$12`**，硬上限 **`$16`**（含 Wave 0 Secure 校准）
+
+## Purpose & Hypothesis
+基于本机 `adv_gns_diag_20261226_120842` 的三项诊断信号与 `ConvFormer46v2` 热启动能力，在**同一条成熟 `exp124` 轨迹**上做干净的单变量 `32M` 续训消融：
+1. **`W2-B1a`（纯熵退火，`160M → 192M`）**：`adv_gns_diag` 测得固定 `entropy_coef=0.03` 在 `192M` 把跨批 PG 信号抵消至 `z=-0.1`（`pg_exact` 为 `z=3.8–5.9`）。检验阶梯式熵退火（`0.03 → 0.005`）能否打破 `exp124 A` 的后期平台。
+2. **`W2-B1b`（部分降低价值权重，`160M → 192M`）**：`adv_gns_diag` 测得 `val/pg_trunk = 11–34×` 且 `192M` 裁剪步与真实策略梯度负对齐（`-0.0162`）；既往 `exp127 B2` 完全截断（`--value_detach`）判 H0，故改为温和降权 `--value_coef 0.1`。
+3. **`W2-B2`（冠军热启动 `m83_b21`，`256M → 288M`）**：从现役冠军 `exp124s2_S2/games_256000000.pt` 零跳过权重热启动至 `convformer_m_v3r_m83_b21`（仅新增 4 个 `slot_riichi_*` 头张量，已本地验证 `widened=True, skipped=[], games=256000000`），检验立直二步头与跨花色同数注意力桶在成熟策略上能否突破 `256M` 平台。
+
+## Method
+### 公共续训配方（全 3 臂一致）
+```
+--engine rust --batch 4096 --clip_eps 0.2 --lr 3e-5 --dup_k 8 --ppo_epochs 1
+--gamma 0.995 --gae_lambda 0.95 --games_per_iter 2048 --games_per_worker 1024
+--workers 1 --target_kl 0.03 --adv_clamp 5.0 --amp_update --tf32 1
+--fast_trunk --compile --bf16_rollout --rollout_values --m46_one_forward
+--fused_adam --uint8_pack --compile_loss --fp8 --async_rollout
+```
+（若 Wave 0 的 `FP8_GATE=FAIL`，回退 BF16 并在 Progress 中注明。）
+每台 Secure pod 设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`、`--cpu_threads $((VCPU / 3))`。
+
+### 3 臂差异
+| 臂名 | 起点权重（仅上传 Secure pod） | 架构 | 相对公共配方唯一差异 | 里程碑 | Seed | 对照基线 |
+|---|---|---|---|---|---:|---|
+| `W2-B1a` | `exp124_A_p2/games_160000000.pt` | `convformer_m_v3r_m46` | `--warmup_updates 0 --value_coef 0.5 --entropy_schedule 0:0.03,160000000:0.025,168000000:0.015,176000000:0.010,184000000:0.005`（注：`train_dnn_ppo.py` 中为阶梯函数） | `176M, 192M` | `1361` | `exp124_A_p2/games_192000000.pt` |
+| `W2-B1b` | `exp124_A_p2/games_160000000.pt` | `convformer_m_v3r_m46` | `--warmup_updates 0 --value_coef 0.1 --entropy_coef 0.03 --entropy_schedule 0:0.03` | `176M, 192M` | `1362` | `exp124_A_p2/games_192000000.pt` |
+| `W2-B2` | `exp124s2_S2/games_256000000.pt` | `convformer_m_v3r_m83_b21` | `--warmup_updates 500 --value_coef 0.5 --entropy_coef 0.03 --entropy_schedule 0:0.03`（`widened=True`，Adam 动量重启，4 个新 `slot_riichi_*` 头张量随机初始化） | `272M, 288M` | `1363` | `exp124s2_S2/games_256000000.pt`（冠军） |
+
+## Wave 0 Calibration Gate（发射前必过）
+- `1× Secure RTX 4090`（`minCudaVersion=12.8`），校验 `md5sum` 与本地 `games_160000000.pt` / `games_256000000.pt` 逐字节一致。
+- 实测 3 臂共卡（no-MPS vs MPS）各 5 迭代：零 OOM、`approx_kl` 稳定、核验 `W2-B1a` 首行 `entropy_coef=0.025` 且 `W2-B2` 触发 `checkpoint widened into this net`。
+
+## Success Criteria（发射前写定）
+按项目规矩（检查点排序只认直接头对头，且关键节点必跑成对半庄）：
+- 本机 `$0` 终审：`20,000` 牌山直接单局头对头 + 成对半庄（`scripts/hanchan_verdict.py`, `2×1,500` 场）对对应基线（`B1a/B1b → 192M`；`B2 → 256M 冠军`），同时报对 `bc49` 走势。
+- **H1（突破平台）**：直接头对头单局 **`≥ +1.0 pp`** 或半庄 **`≥ +500 uma/座位/半庄` 且 `z ≥ 2.5`**。
+- **H0**：未达上述阈值。
+
+## Progress
+- [2026-12-26 PST] 预注册创建；本地验证 `convformer_m_v3r_m83_b21` 兼容 `games_256000000.pt`（`widened=True, missing=['slot_riichi_tile.{weight,bias}', 'slot_riichi_red.{weight,bias}'], skipped=[], games=256000000`）。
+
+## Results
+
+## Conclusion
+
+## Artifacts
+| Path | Description |
+|---|---|
+| `experiments/exp135_ops/wave0_calib_s.py` | Secure 3 臂共卡校准脚本 |
+| `/data/LLM_Mahjong/experiments/probes/exp135_stage/` | Wave 0 日志与 `wave0_calib_s.json` |
