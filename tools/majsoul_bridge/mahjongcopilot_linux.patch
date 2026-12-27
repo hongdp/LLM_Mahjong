@@ -1,0 +1,131 @@
+diff --git a/bot/factory.py b/bot/factory.py
+index 47d8b2f..2feac7b 100644
+--- a/bot/factory.py
++++ b/bot/factory.py
+@@ -2,12 +2,12 @@
+ from common.settings import Settings
+ from common.utils import Folder, sub_file
+ from .bot import Bot, GameMode
+-from .local.bot_local import BotMortalLocal
+ from .mjapi.bot_mjapi import BotMjapi
+ from .akagiot.bot_akagiot import BotAkagiOt
++from .llmmahjong.bot_llmmahjong import BotLlmMahjong  # LLM_Mahjong
+ 
+ 
+-MODEL_TYPE_STRINGS = ["Local", "AkagiOT", "MJAPI"]
++MODEL_TYPE_STRINGS = ["Local", "AkagiOT", "MJAPI", "LLM_Mahjong"]
+ 
+ 
+ def get_bot(settings:Settings) -> Bot:
+@@ -15,6 +15,7 @@ def get_bot(settings:Settings) -> Bot:
+     
+     match settings.model_type:
+         case "Local":   
++            from .local.bot_local import BotMortalLocal  # lazy-imported BotMortalLocal
+             model_files:dict = {
+                 GameMode.MJ4P: sub_file(Folder.MODEL, settings.model_file),
+                 GameMode.MJ3P: sub_file(Folder.MODEL, settings.model_file_3p)
+@@ -24,6 +25,8 @@ def get_bot(settings:Settings) -> Bot:
+             bot = BotAkagiOt(settings.akagi_ot_url, settings.akagi_ot_apikey)
+         case "MJAPI":
+             bot = BotMjapi(settings)
++        case "LLM_Mahjong":
++            bot = BotLlmMahjong(settings.llmmahjong_url)
+         case _:
+             raise ValueError(f"Unknown model type: {settings.model_type}")
+ 
+diff --git a/common/utils.py b/common/utils.py
+index 6a6f71b..184ee33 100644
+--- a/common/utils.py
++++ b/common/utils.py
+@@ -175,7 +175,7 @@ def is_certificate_installed(cert_file:str) -> tuple[bool, str]:
+             cmd = ['security', 'find-certificate', '-c', serial_number, '/Library/Keychains/System.keychain']
+             store_found_phrase = 'attributes:'
+         else:   # unsupported platform
+-            return False
++            return False, "unsupported platform"
+         args = sub_run_args()
+         result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
+         # Check if the command output indicates the certificate was found
+diff --git a/game/browser.py b/game/browser.py
+index ac8a0ee..9f5e499 100644
+--- a/game/browser.py
++++ b/game/browser.py
+@@ -4,6 +4,7 @@ import time
+ import threading
+ import queue
+ import os
++import sys
+ 
+ from io import BytesIO
+ from playwright._impl._errors import TargetClosedError
+@@ -96,8 +97,12 @@ class GameBrowser:
+                 try:
+                     # Initilize browser
+                     chromium = playwright.chromium
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] if sys.platform.startswith("linux") else []
++                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
+                     self.context = chromium.launch_persistent_context(
+                         user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
++                        executable_path=_exec_path,
++                        ignore_https_errors=sys.platform.startswith("linux"),
+                         headless=False,
+                         viewport={'width': self.width, 'height': self.height},
+                         proxy=proxy_object,
+@@ -106,7 +111,8 @@ class GameBrowser:
+                             "--noerrdialogs",
+                             "--no-sandbox",
+                             disable_extensions_except_args,
+-                            load_extension_args
++                            load_extension_args,
++                            *_linux_gl,
+                         ]
+                     )
+                 except Exception as e:
+@@ -116,13 +122,17 @@ class GameBrowser:
+                 try:
+                     # Initilize browser
+                     chromium = playwright.chromium
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] if sys.platform.startswith("linux") else []
++                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
+                     self.context = chromium.launch_persistent_context(
+                         user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
++                        executable_path=_exec_path,
++                        ignore_https_errors=sys.platform.startswith("linux"),
+                         headless=False,
+                         viewport={'width': self.width, 'height': self.height},
+                         proxy=proxy_object,
+                         ignore_default_args=["--enable-automation"],
+-                        args=["--noerrdialogs", "--no-sandbox"]
++                        args=["--noerrdialogs", "--no-sandbox", *_linux_gl]
+                     )
+                 except Exception as e:
+                     LOGGER.error('Error launching the browser: %s', e, exc_info=True)
+diff --git a/mitm.py b/mitm.py
+index 3fa23d2..07c2265 100644
+--- a/mitm.py
++++ b/mitm.py
+@@ -1,3 +1,4 @@
++import sys
+ """ Mitm proxy server for intercepting data to/from the game server"""
+ import threading
+ import asyncio
+@@ -172,6 +173,8 @@ class MitmController:
+             with_termlog=False,
+             with_dumper=False,
+         )
++        # pass large bodies through without buffering (game wasm.gz is gzip-encoded, 46MB decoded)
++        self.dump_master.options.update(stream_large_bodies="1m")
+         try:
+             LOGGER.info("Starting mitm server%s, proxy=%s", up_log_str, self.proxy_str)
+             self.dump_master.addons.add(self.ws_data_addon)
+@@ -211,6 +214,9 @@ class MitmController:
+         if not utils.wait_for_file(self.cert_file, timeout):
+             LOGGER.error("MITM certificate not found: %s", self.cert_file)
+             return False
++        if sys.platform.startswith("linux"):
++            LOGGER.info("Linux Playwright uses ignore_https_errors=True; skipping host root CA install (%s)", self.cert_file)
++            return True
+         res, text = utils.is_certificate_installed(self.cert_file)
+         if res:
+             LOGGER.info("MITM certificate already installed: %s", self.cert_file)
