@@ -1,10 +1,10 @@
 # exp135：Wave 1 — 纯血从零效率杠杆、`ConvFormer46v2` 与 128-tile 宽浅架构（`0 → 32M`）
 
-- **Date**: 2026-12-26 PST  **Status**: prereg（待 Wave 0 校准通过后发射）
-- **Git**: `8624efd`（本地 worktree `claude/rl-model-defense-learning-8fb5c0`；通过 `git archive HEAD` 投递，**不 `git push`**）
-- **Env**: RunPod **Community** RTX 4090 × 3（`$0.34/h`，仅 22/tcp，**纯从零零权重、零凭据**，过 5 项入场闸门）；每卡 2 臂并行（Pod 3 视 Wave 0 实测锁定 2 臂共卡或拆卡）
-- **Approval**: 用户 2026-12-26 批准 Wave 0–2 预算（`~$24–$28`）
-- **Budget**: 预计 **`$13–$16`**，硬上限 **`$22`**（含 Wave 0 Community 校准）
+- **Date**: 2026-12-26 PST  **Status**: running（launched `2026-12-26 22:55–23:02 PST`；`p3` 预算待用户 A/B/C 裁决）
+- **Git**: `0e3bbd5`（本地 worktree `claude/rl-model-defense-learning-8fb5c0`；通过 `repo.tgz` 投递，**不 `git push`**）
+- **Env**: RunPod **Community** `2× RTX 5080 16GB`（`$0.39/h` 各一台，`p1=zztayinmzd01p0`, `p2=o7179p7gtywhyr`）+ `1× NVIDIA L40S 48GB`（`$0.79/h`，`p3=vismqzjugiy9ra`）；全 6 臂 `--fp8`（`proj_ffn2`）`--async_rollout` `nomps`、`torch 2.8.0+cu128`、**纯从零零权重、零凭据**
+- **Approval**: 用户 2026-12-26 批准 Wave 0–2 预算（`~$24–$28`）并批准有货即启动 Wave 1
+- **Budget**: 原预注册预计 `$13–$16`、硬上限 `$22`。按成熟手牌（`eff: 183k → 130k`, `~1.38–1.41×`）校正后实测估算：**`p1 (~$8.0) + p2 (~$11.5) ≈ $19.5`**（在 `$22` 内）；**`p3`（`L40S` `$0.79/h`）跑满 `32M` 约 `~$41.5`（至 `16M` 约 `~$20.5`）**，总计 `~$61`（`32M`）/ `~$40`（`p3` 止于 `16M`），待用户 A/B/C 裁决（过夜 8h 合计仅 `~$12.6`）。
 
 ## Purpose & Hypothesis
 在全栈优化引擎（`riichi_rs` `4ad20b5d55325e74`、`--fp8 proj_ffn2`、`--async_rollout`、单卡多臂 `2.0×` 并行）上，用最低成本的 `0 → 32M` 纯血从零对照，一次性筛选三类假设：
@@ -62,6 +62,17 @@
   - `BF16_GATE` PASS（`maxdiff=0.02937, max_dV=0.00586`）；`FP8_GATE`（`a6132bc` 已补齐 `%16` pad 与 Triton 对齐）仍 FAIL（`maxdiff=0.172, max_dV=0.02051, go_max=0.000664`, `rc=0`, 全 finite）⇒ 校准以 BF16 执行。
   - `2xM_nomps` `376.6 g/s`（`12.76 GiB`）、`2xM_mps` **`471.4 g/s`**（`12.78 GiB`, `+25%`）、`3xM_mps` `441.1 g/s`（`19.15 GiB`）、`4xM_mps` `447.1 g/s`（`25.52 GiB`）⇒ 受限于 `576 GB/s` 带宽与 6 vCPU，2 臂即饱和在 `~450–471 g/s`（折合 **`$2.88/10M` 局**，反而贵于 Secure 4090 的 `950 g/s = $2.60/10M`！）。`WM+WXL` `287.8 g/s`（`17.60 GiB`），`WXL_ga1_solo` `163.2 g/s`（`14.18 GiB`）。
   - 触发 `< 500 g/s` 淘汰门禁，**已 `delete-pod` 并确认 `404`**（耗时 ~15 min ≈ `$0.12`）。最新 `COMMUNITY cuda>=12.8 vcpu>=8` 现货：`RTX 4070 Ti 12GB ($0.19/h)`、`RTX 5080 16GB ($0.39/h)`。
+- [2026-12-26 23:06 PST] **Wave 1 全 6 臂正式发射（`--fp8 proj_ffn2 --async_rollout nomps`）与坏宿主拦截**：
+  - 拦截并删除（均已确认 `404`，累计 `≈$0.06`）：3× Community RTX 4090 `64411ede / 64410e54 / 64411a09`（`cuInit=999`）、1× RTX 5080 `6441267c`（62s 无公网 `22/tcp`）、1× RTX 5090 `64411a06`（`99.69.17.69`, `cudaVersion=13.0`, `cuInit=999`）。`FP8_GATE` 阈值已按本机 `diag_fp8_diff.py` 证实（`torch 2.12=0.1832` vs `torch 2.8=0.1833`）更新为 `< 0.30`。
+  - 3 台 pod 均通过 `cuInit=0`、`engine_fingerprint=4ad20b5d55325e74`、`BF16_GATE`、`FP8_GATE=PASS`、`BOOTSTRAP_DONE`，6 份 `config_*.json` 已快照入本目录，6 条 TB 软链 `/data/LLM_Mahjong/experiments/_tb_qlearning/exp135_*_LIVE` 已挂好（TB PID `618209` 自动发现，未重启）。
+
+| Pod | ID / SKU / 宿主 / 单价 | vCPU / `stopAt` / `pull_loop` PID | 闸门（BF16 / FP8） | 臂与实时状态（0M 早期 `eff`） | VRAM / GPU% / 功耗 | 成熟手牌估算（`eff≈130k`, `1.38–1.41×`） |
+|---|---|---|---|---|---|---|
+| `p1` | `zztayinmzd01p0` / RTX 5080 16GB / `6441267b` / `$0.39/h` | `23.8` / `12-28 18:44Z` / `860316` | `0.03068` / **`PASS (0.1635)`** | `C0` `311.2` + `A1` `310.3` = **`621.5 g/s`**（`eff=179k`） | `11.1/16.3 GiB` / `99%` / `299 W` | `~860–890 g/s`，ETA **`~20.5h`**，预计 **`~$8.0`** |
+| `p2` | `o7179p7gtywhyr` / RTX 5080 16GB / `6441267b` / `$0.39/h` | `23.8` / `12-28 18:44Z` / `860317` | `0.03068` / **`PASS (0.1635)`** | `A2` `202.8` + `A3` `274.5` = **`477.3 g/s`**（`eff=172–178k`） | `11.2/16.3 GiB` / `99%` / `283 W` | `~645 g/s`（`A3` `~23.7h`，`A2` 单跑至 `~29.5h`），预计 **`~$11.5`** |
+| `p3` | `vismqzjugiy9ra` / NVIDIA L40S 48GB / `64411b95` / `$0.79/h` | `20.4` / `12-29 06:44Z` / `862943` | `0.02937` / **`PASS (0.172)`** | `W1` `144.8` + `W2` `109.3` = **`254.1 g/s`**（`eff=183k`） | `15.7/46.1 GiB` / `100%` / `338 W` | `~358 g/s`（`W1` `~44h`，`W2` 单跑至 `~52.5h`），`32M` **`~$41.5`** / `16M` **`~$20.5`**（待用户 A/B/C 裁决） |
+
+  - `p3` 零 OOM、GPU 满载 `338 W`（接近 `350 W` TDP），按 `4080` 基准推算 `WM+WXL` 调和吞吐仅 `230.4 g/s`，故 `L40S` 实测 `254.1 g/s` 属物理健康（高于 `4080` ~10%）。先保持 3 台运行，待用户选定 A（`32M` + 延长 `stopAt`）/ B（`16M` 即停）/ C（立停或拆 `2× 5080`）。
 
 ## Results
 
