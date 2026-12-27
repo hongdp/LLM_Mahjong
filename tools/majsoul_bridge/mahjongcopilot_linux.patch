@@ -34,6 +34,48 @@ index 47d8b2f..2feac7b 100644
          case _:
              raise ValueError(f"Unknown model type: {settings.model_type}")
  
+diff --git a/bot_manager.py b/bot_manager.py
+index b1c6ee5..d1efd3a 100644
+--- a/bot_manager.py
++++ b/bot_manager.py
+@@ -365,13 +365,19 @@ class BotManager:
+             if liqi_method in METHODS_TO_IGNORE:
+                 ...
+             
+-            elif (liqi_type, liqi_method) == (liqi.MsgType.RES, liqi.LiqiMethod.oauth2Login):
+-                # lobby login msg
+-                if self.lobby_flow_id is None:  # record first time in lobby
+-                    LOGGER.info("Lobby oauth2Login msg: %s", liqimsg)
+-                    LOGGER.info("Lobby login done. lobby flow ID = %s", msg.flow_id)                   
++            elif liqi_type == liqi.MsgType.RES and liqi_method in (
++                liqi.LiqiMethod.oauth2Login,
++                liqi.LiqiMethod.login,
++                liqi.LiqiMethod.emailLogin,
++            ):
++                # lobby login msg (error-checked; avoid logging tokens/full payload)
++                err_obj = (liqimsg.get("data") or {}).get("error")
++                if err_obj:
++                    LOGGER.warning("Lobby login error (%s): %s", liqi_method, err_obj.get("code") if isinstance(err_obj, dict) else err_obj)
++                elif self.lobby_flow_id is None:  # record first time in lobby
++                    LOGGER.info("Lobby login done (%s). lobby flow ID = %s", liqi_method, msg.flow_id)
+                     self.lobby_flow_id = msg.flow_id
+-                    self.automation.on_lobby_login(liqimsg)                    
++                    self.automation.on_lobby_login(liqimsg)
+                 else:
+                     LOGGER.warning("Lobby flow exists %s, ignoring new lobby flow %s", self.lobby_flow_id, msg.flow_id)
+             
+diff --git a/common/settings.py b/common/settings.py
+index 397a277..6d408c2 100644
+--- a/common/settings.py
++++ b/common/settings.py
+@@ -46,6 +46,7 @@ class Settings:
+         self.mjapi_secret:str = self._get_value("mjapi_secret", "")
+         self.mjapi_models:list = self._get_value("mjapi_models",[])
+         self.mjapi_model_select:str = self._get_value("mjapi_model_select","baseline")
++        self.llmmahjong_url:str = self._get_value("llmmahjong_url", "http://127.0.0.1:8765")  # LLM_Mahjong
+         
+         # Automation settings
+         self.enable_automation:bool = self._get_value("enable_automation", False, self.valid_bool)
 diff --git a/common/utils.py b/common/utils.py
 index 6a6f71b..184ee33 100644
 --- a/common/utils.py
@@ -48,7 +90,7 @@ index 6a6f71b..184ee33 100644
          result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
          # Check if the command output indicates the certificate was found
 diff --git a/game/browser.py b/game/browser.py
-index ac8a0ee..9f5e499 100644
+index ac8a0ee..82abee4 100644
 --- a/game/browser.py
 +++ b/game/browser.py
 @@ -4,6 +4,7 @@ import time
@@ -63,7 +105,7 @@ index ac8a0ee..9f5e499 100644
                  try:
                      # Initilize browser
                      chromium = playwright.chromium
-+                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] if sys.platform.startswith("linux") else []
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--ignore-certificate-errors", "--disable-quic"] if sys.platform.startswith("linux") else []
 +                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
                      self.context = chromium.launch_persistent_context(
                          user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
@@ -86,7 +128,7 @@ index ac8a0ee..9f5e499 100644
                  try:
                      # Initilize browser
                      chromium = playwright.chromium
-+                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"] if sys.platform.startswith("linux") else []
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--ignore-certificate-errors", "--disable-quic"] if sys.platform.startswith("linux") else []
 +                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
                      self.context = chromium.launch_persistent_context(
                          user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
@@ -101,25 +143,145 @@ index ac8a0ee..9f5e499 100644
                      )
                  except Exception as e:
                      LOGGER.error('Error launching the browser: %s', e, exc_info=True)
+@@ -130,7 +140,7 @@ class GameBrowser:
+ 
+             try:
+                 self.page = self.context.new_page()
+-                self.page.goto(url)
++                self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+             except Exception as e:
+                 LOGGER.error('Error opening page. Check if certificate is installed. \n%s',e)
+ 
+diff --git a/game/game_state.py b/game/game_state.py
+index 4e9beef..11084c9 100644
+--- a/game/game_state.py
++++ b/game/game_state.py
+@@ -539,14 +539,17 @@ class GameState:
+         
+         # LiqiAction.Hule -> MJAI END_KYOKU
+         elif liqi_data_name in LiqiAction.Hule:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.NoTile -> MJAI END_KYOKU
+         elif liqi_data_name == LiqiAction.NoTile:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.LiuJu -> MJAI END_KYOKU
+         elif liqi_data_name == LiqiAction.LiuJu:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.MJStart: once at new game start 
+@@ -558,6 +561,13 @@ class GameState:
+             LOGGER.warning('Unknown liqi_data name %s', liqi_data_name)
+             return None
+         
++    def _llm_forward_end_kyoku(self, name, data):
++        """ LLM_Mahjong: forward the liqi round result to the bot (for logging)"""
++        try:
++            self.mjai_bot.react({'type': 'end_kyoku', 'liqi_name': name, 'liqi_data': data})
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning('end_kyoku forward failed: %s', e)
++
+     def ms_end_kyoku(self) -> dict | None:
+         """ End kyoku and get None as reaction"""
+         self.mjai_pending_input_msgs = []
+@@ -575,6 +585,10 @@ class GameState:
+         if 'result' in liqi_data:
+             # process end result
+             pass
++        try:    # LLM_Mahjong: forward final result to the bot (for logging)
++            self.mjai_bot.react({'type': 'end_game', 'liqi_data': liqi_data})
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning('end_game forward failed: %s', e)
+         
+         # self.mjai_pending_input_msgs.append(
+         #     {
+diff --git a/liqi.py b/liqi.py
+index 749824a..34e5118 100644
+--- a/liqi.py
++++ b/liqi.py
+@@ -32,6 +32,8 @@ class LiqiMethod:
+     fetchAccountActivityData    = '.lq.Lobby.fetchAccountActivityData'
+     fetchServerTime             = '.lq.Lobby.fetchServerTime'
+     oauth2Login                 = '.lq.Lobby.oauth2Login'
++    login                       = '.lq.Lobby.login'
++    emailLogin                  = '.lq.Lobby.emailLogin'
+     checkNetworkDelay           = '.lq.FastTest.checkNetworkDelay'
+     syncGame                    = '.lq.FastTest.syncGame'
+     finishSyncGame              = '.lq.FastTest.finishSyncGame'
 diff --git a/mitm.py b/mitm.py
-index 3fa23d2..07c2265 100644
+index 3fa23d2..9bd66a1 100644
 --- a/mitm.py
 +++ b/mitm.py
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,6 @@
 +import sys
++import socket
++import time
  """ Mitm proxy server for intercepting data to/from the game server"""
  import threading
  import asyncio
-@@ -172,6 +173,8 @@ class MitmController:
+@@ -124,6 +127,10 @@ class MitmController:
+         self.proxy_port = port
+         self.upstream_proxy = upstream_proxy
+         self.mode = mode
++        if mode in (HTTP, SOCKS5):
++            self.proxy_str = f"{mode}://127.0.0.1:{port}"
++        else:
++            raise ValueError(f"Unsupported mitm mode: {mode}")
+         # Start thread
+         self.mitm_thread = threading.Thread(
+             name="MitmThread",
+@@ -131,6 +138,13 @@ class MitmController:
+             daemon=True
+         )
+         self.mitm_thread.start()
++        deadline = time.time() + 5.0
++        while time.time() < deadline:
++            try:
++                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
++                    break
++            except OSError:
++                time.sleep(0.05)
+     
+     def _run_mitm_task(self):
+         """Thread target: this runs the event loop for the async part."""
+@@ -146,6 +160,7 @@ class MitmController:
+         if self.mode==HTTP:
+             if self.upstream_proxy:
+                 opts = options.Options(
++                    listen_host="127.0.0.1",
+                     listen_port=self.proxy_port,
+                     confdir=str(self.mitm_config_folder),
+                     mode=[f"upstream:{self.upstream_proxy}"],
+@@ -153,12 +168,14 @@ class MitmController:
+                 up_log_str = f" (upstream_proxy={self.upstream_proxy})"
+             else:
+                 opts = options.Options(
++                    listen_host="127.0.0.1",
+                     listen_port=self.proxy_port,
+                     confdir=str(self.mitm_config_folder),
+                 )
+             self.proxy_str = f"{HTTP}://{ip_port}"
+         elif self.mode==SOCKS5:
+             opts = options.Options(
++                listen_host="127.0.0.1",
+                 listen_port=self.proxy_port,
+                 confdir=str(self.mitm_config_folder),
+                 mode=[SOCKS5],
+@@ -172,6 +189,9 @@ class MitmController:
              with_termlog=False,
              with_dumper=False,
          )
 +        # pass large bodies through without buffering (game wasm.gz is gzip-encoded, 46MB decoded)
-+        self.dump_master.options.update(stream_large_bodies="1m")
++        # http2=False avoids mitmproxy 10.2.4 client-disconnect failures on wss:// gateway upgrades
++        self.dump_master.options.update(stream_large_bodies="1m", http2=False)
          try:
              LOGGER.info("Starting mitm server%s, proxy=%s", up_log_str, self.proxy_str)
              self.dump_master.addons.add(self.ws_data_addon)
-@@ -211,6 +214,9 @@ class MitmController:
+@@ -211,6 +231,9 @@ class MitmController:
          if not utils.wait_for_file(self.cert_file, timeout):
              LOGGER.error("MITM certificate not found: %s", self.cert_file)
              return False

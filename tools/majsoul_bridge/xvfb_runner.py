@@ -5,25 +5,31 @@ Runs under /data/MahjongCopilot/venv/bin/python (NO torch required in that venv;
 our DNN agent runs in a separate CPU-only serve_mjai_bot.py process on 127.0.0.1:18765).
 
 Modes:
-  --mode login : Xvfb + localhost-only x11vnc (:5999) + MC browser (no automation)
-                 so the user logs into their alt account once to save browser_data.
-  --mode run   : CPU serve_mjai_bot.py + duty-cycle BotManager loop enforcing
-                 <=2h/session, >=1h break, <=8h/day, <=30 games/day, active window,
-                 graceful finish-current-match stop, and fail-safe pause on login loss/CAPTCHA.
-  --mode smoke : Offline E2E smoke test under Xvfb verifying bot server, mitmproxy,
-                 and Playwright Chromium WebGL2 boot & shutdown cleanly.
+  --mode login      : Xvfb + localhost-only x11vnc (:5999) + MC browser (no automation)
+                      so the user logs into their alt account once to save browser_data.
+  --mode cred-login : Load credentials from ~/.config/llm_mahjong/majsoul_creds.json (0600),
+                      fill login form once via Playwright without logging secrets, capture
+                      cred_login_result.png, and flush browser_data cleanly.
+  --mode run        : CPU serve_mjai_bot.py + duty-cycle BotManager loop enforcing
+                      <=2h/session, >=1h break, <=8h/day, <=30 games/day, active window,
+                      graceful finish-current-match stop, and fail-safe pause on login loss/CAPTCHA.
+  --mode smoke      : Offline E2E smoke test under Xvfb verifying bot server, mitmproxy,
+                      and Playwright Chromium WebGL2 boot & shutdown cleanly.
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
+import io
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime
@@ -40,10 +46,16 @@ DEFAULT_EXP_DIR = "/data/LLM_Mahjong/experiments/majsoul_xvfb_live"
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+from majsoul_creds import (  # noqa: E402
+    DEFAULT_CREDS_PATH,
+    load_creds,
+    mask_username,
+)
 from schedule_policy import (  # noqa: E402
     DailyState,
     ScheduleConfig,
     can_start_session,
+    plan_next_session,
     record_session_end,
     should_stop_queuing,
 )
@@ -94,7 +106,7 @@ class ManagedServices:
         self.bm = None
         self._cleaned = False
 
-    def start_xvfb(self, display: str, screen: str = "1280x800x24") -> None:
+    def start_xvfb(self, display: str, screen: str = "1280x900x24") -> None:
         os.environ["DISPLAY"] = display
         # Clean stale X lock only if no process holds the display
         self.xvfb = subprocess.Popen(
@@ -249,8 +261,21 @@ def write_attention(exp_dir: str, reason: str, bm=None) -> None:
     log(f"NEEDS_ATTENTION: {reason} -> {path}")
 
 
+def _configure_mc_logger() -> None:
+    import logging
+    from common.log_helper import LOGGER
+
+    if not LOGGER.handlers:
+        h = logging.StreamHandler(sys.stdout)
+        h.setLevel(logging.INFO)
+        h.setFormatter(logging.Formatter("[MC %(levelname)s] %(message)s"))
+        LOGGER.addHandler(h)
+        LOGGER.setLevel(logging.INFO)
+
+
 def run_login_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     configure_mc_env(args.mc_dir, args.chrome_exec)
+    _configure_mc_logger()
     svc.start_xvfb(args.display)
     svc.start_vnc(args.display, args.vnc_port)
     # Start a local bot server so BotManager finishes initializing cleanly with zero error banner
@@ -275,6 +300,368 @@ def run_login_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         if bm.main_thread_exception:
             log(f"BotManager error: {bm.main_thread_exception}")
             return 1
+
+
+def _sanitize_secret(text: str, *secrets: str) -> str:
+    out = text
+    for s in secrets:
+        if s:
+            out = out.replace(s, "[REDACTED]")
+    return out
+
+
+def _save_diagnostic_png(bm, exp_dir: str, filename: str, display: str) -> str | None:
+    os.makedirs(exp_dir, exist_ok=True)
+    out_path = os.path.join(exp_dir, filename)
+    png = None
+    if bm is not None and getattr(bm, "browser", None) is not None:
+        try:
+            png = bm.browser.screen_shot()
+        except Exception as e:
+            log(f"Playwright screenshot warning: {type(e).__name__}: {e}")
+    if png:
+        Path(out_path).write_bytes(png)
+        log(f"Saved screenshot -> {out_path} ({len(png)} bytes)")
+        return out_path
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "x11grab",
+                "-video_size",
+                "1280x900",
+                "-i",
+                f"{display}.0",
+                "-vframes",
+                "1",
+                out_path,
+            ],
+            check=True,
+            timeout=10,
+        )
+        log(f"Saved fallback x11grab screenshot -> {out_path}")
+        return out_path
+    except Exception as e:
+        log(f"Fallback screenshot failed: {type(e).__name__}: {e}")
+        return None
+
+
+def _is_majsoul_cn_login_ready(png_bytes: bytes | None) -> bool:
+    """Return True when the gold Majsoul login button pixels are visible at ~1280x720."""
+    if not png_bytes:
+        return False
+    try:
+        from PIL import Image
+
+        im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        iw, ih = im.size
+        x = min(iw - 1, max(0, int(round(iw * 950 / 1280))))
+        hits = 0
+        for ref_y in (406, 414, 422, 430, 438):
+            y = min(ih - 1, max(0, int(round(ih * ref_y / 720))))
+            r, g, b = im.getpixel((x, y))
+            if r > 180 and g > 140 and b < 155:
+                hits += 1
+        return hits >= 3
+    except Exception:
+        return False
+
+
+def _real_click(page, x: int, y: int) -> None:
+    page.mouse.move(x, y, steps=4)
+    page.mouse.down()
+    time.sleep(0.08)
+    page.mouse.up()
+
+
+def _active_element_meta(page) -> dict:
+    try:
+        return page.evaluate(
+            """() => {
+                const el = document.activeElement;
+                if (!el) return null;
+                return {
+                    tag: el.tagName || '',
+                    type: el.type || '',
+                    id: el.id || '',
+                    cls: String(el.className || '').slice(0, 40)
+                };
+            }"""
+        )
+    except Exception as e:
+        return {"err": type(e).__name__}
+
+
+def _inputs_meta_only(page) -> list[dict]:
+    try:
+        return page.evaluate(
+            """() => Array.from(document.querySelectorAll('input, textarea')).map((el, i) => {
+                const st = window.getComputedStyle(el);
+                return {
+                    i,
+                    tag: el.tagName,
+                    type: el.type || '',
+                    display: st.display,
+                    opacity: st.opacity,
+                    vis: st.visibility
+                };
+            })"""
+        )
+    except Exception:
+        return []
+
+
+def _run_cred_login_in_browser_thread(bm, username: str, password: str, result: dict, done: threading.Event) -> None:
+    """Runs strictly inside GameBrowser's Playwright thread. Never logs secrets."""
+    try:
+        page = bm.browser.page
+        if page is None:
+            result["ok"] = False
+            result["error"] = "browser page is None"
+            return
+
+        vp = page.viewport_size or {"width": bm.st.browser_width, "height": bm.st.browser_height}
+        w, h = int(vp["width"]), int(vp["height"])
+        result["viewport"] = f"{w}x{h}"
+
+        # Inspect DOM metadata only (never call input_value() or read .value).
+        inputs = page.locator("input")
+        input_count = inputs.count()
+        input_meta = []
+        vis_pw = None
+        vis_user = None
+        for idx in range(input_count):
+            el = inputs.nth(idx)
+            try:
+                visible = el.is_visible()
+                itype = (el.get_attribute("type") or "").lower()
+                ph = el.get_attribute("placeholder") or ""
+                box = el.bounding_box()
+                input_meta.append(
+                    {"i": idx, "vis": visible, "type": itype, "ph": ph[:24], "box": box}
+                )
+                if not visible:
+                    continue
+                if itype == "password" and vis_pw is None:
+                    vis_pw = el
+                elif itype in ("", "text", "email") and vis_user is None:
+                    vis_user = el
+            except Exception:
+                continue
+
+        btn_count = 0
+        try:
+            btn_count = page.locator("button, [role='button']").count()
+        except Exception:
+            pass
+        result["input_count"] = input_count
+        result["input_meta"] = input_meta
+        result["button_count"] = btn_count
+
+        if vis_pw is not None and vis_user is not None:
+            result["strategy"] = "dom_inputs"
+            vis_user.click(timeout=5000)
+            vis_user.fill(username, timeout=5000)
+            time.sleep(0.25)
+            vis_pw.click(timeout=5000)
+            vis_pw.fill(password, timeout=5000)
+            time.sleep(0.3)
+
+            submit_action = None
+            btn_pattern = re.compile(r"進入遊戲|进入游戏|登入|登录|Log\s*in", re.IGNORECASE)
+            try:
+                cand = page.get_by_text(btn_pattern)
+                for idx in range(cand.count()):
+                    c = cand.nth(idx)
+                    if c.is_visible():
+                        c.click(timeout=4000)
+                        submit_action = f"text_match[{idx}]"
+                        break
+            except Exception:
+                pass
+
+            if submit_action is None:
+                try:
+                    vis_pw.press("Enter", timeout=3000)
+                    submit_action = "enter_key"
+                except Exception:
+                    pass
+
+            if submit_action is None:
+                sx, sy = int(w * 950 / 1280), int(h * 422 / 720)
+                _real_click(page, sx, sy)
+                submit_action = f"canvas_click({sx},{sy})"
+
+            result["submit_action"] = submit_action
+            result["ok"] = True
+        else:
+            # Verified 1280x720 LayaAir login canvas coordinates
+            result["strategy"] = "canvas_fallback"
+            ux, uy = int(w * 950 / 1280), int(h * 206 / 720)
+            px, py = int(w * 950 / 1280), int(h * 286 / 720)
+            sx, sy = int(w * 950 / 1280), int(h * 422 / 720)
+
+            _real_click(page, ux, uy)
+            time.sleep(0.5)
+            u_active = _active_element_meta(page)
+            result["u_active"] = u_active
+            result["all_inputs_after_click"] = _inputs_meta_only(page)
+            u_is_input = bool(u_active and u_active.get("tag") in ("INPUT", "TEXTAREA"))
+            if u_is_input:
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+            page.keyboard.type(username, delay=35)
+            time.sleep(0.3)
+
+            _real_click(page, px, py)
+            time.sleep(0.5)
+            p_active = _active_element_meta(page)
+            result["p_active"] = p_active
+            p_is_input = bool(p_active and p_active.get("tag") in ("INPUT", "TEXTAREA"))
+            if p_is_input:
+                page.keyboard.press("Control+A")
+                page.keyboard.press("Backspace")
+            page.keyboard.type(password, delay=35)
+            time.sleep(0.4)
+
+            _real_click(page, sx, sy)
+            result["submit_action"] = f"canvas_click(u_in={u_is_input},p_in={p_is_input},submit=({sx},{sy}))"
+            result["ok"] = True
+    except Exception as e:
+        result["ok"] = False
+        result["error"] = f"{type(e).__name__}: {_sanitize_secret(str(e), username, password)}"
+    finally:
+        done.set()
+
+
+def run_cred_login_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
+    creds = load_creds(Path(args.creds_path))
+    ms_url = creds["ms_url"]
+    masked = mask_username(creds["username"])
+    log(f"Loaded credentials for {masked} ({ms_url})")
+
+    configure_mc_env(args.mc_dir, args.chrome_exec)
+    svc.start_xvfb(args.display)
+    svc.start_bot_server(
+        args.bot_python, args.ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+    )
+    from bot_manager import BotManager
+    from game.img_proc import ImgTemp
+
+    _configure_mc_logger()
+
+    st = build_mc_settings(args, enable_automation=False, auto_join=False, ms_url=ms_url)
+    bm = BotManager(st)
+    svc.bm = bm
+    bm.start()
+
+    # Wait up to 45s for page title / initial load
+    deadline = time.time() + 45.0
+    while time.time() < deadline:
+        if bm.main_thread_exception:
+            log(f"BotManager error: {bm.main_thread_exception}")
+            return 1
+        if bm.browser.is_page_normal():
+            break
+        time.sleep(0.5)
+    if not bm.browser.is_page_normal():
+        _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+        log(
+            f"CRED_LOGIN_PAGE_TIMEOUT: running={bm.browser.is_running()} "
+            f"page={bm.browser.page is not None} title={bm.browser._page_title!r} "
+            f"mitm={bm.mitm_server.is_running()} exc={bm.main_thread_exception} gexc={bm.game_exception}"
+        )
+        return 1
+
+    # Wait dynamically up to 240s for either lobby login/MAIN_MENU or the rendered login button
+    log("Page loaded; waiting up to 240s for login UI gold button (or auto-login)...")
+    ui_ready = False
+    mm_already = False
+    wait_start = time.time()
+    last_hb = wait_start
+    ready_deadline = wait_start + 240.0
+    while time.time() < ready_deadline:
+        if bm.lobby_flow_id is not None:
+            break
+        try:
+            mm_ok, _ = bm.automation.g_v.comp_temp(ImgTemp.MAIN_MENU)
+            if mm_ok:
+                mm_already = True
+                log("MAIN_MENU already detected before login submission")
+                break
+        except Exception:
+            pass
+        png = bm.browser.screen_shot()
+        if _is_majsoul_cn_login_ready(png):
+            log("Login UI ready (gold button detected); settling 1.5s...")
+            time.sleep(1.5)
+            ui_ready = True
+            break
+        now_t = time.time()
+        if now_t - last_hb >= 20.0:
+            log(f"Still waiting for login UI gold button (elapsed={now_t - wait_start:.0f}s)...")
+            last_hb = now_t
+        time.sleep(3.0)
+
+    if bm.lobby_flow_id is None and not mm_already:
+        if not ui_ready:
+            _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+            log("CRED_LOGIN_UI_NOT_READY: gold button not detected within 240s; aborting without clicking.")
+            return 2
+        done = threading.Event()
+        result: dict = {}
+        bm.browser._action_queue.put(
+            lambda: _run_cred_login_in_browser_thread(
+                bm, creds["username"], creds["password"], result, done
+            )
+        )
+        if not done.wait(timeout=30.0):
+            _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+            log("CRED_LOGIN_SUBMIT_TIMEOUT: browser action callback did not finish within 30s")
+            return 2
+
+        log(
+            "Login submission summary: "
+            f"ok={result.get('ok')} strategy={result.get('strategy')} "
+            f"viewport={result.get('viewport')} inputs={result.get('input_count')} "
+            f"buttons={result.get('button_count')} submit={result.get('submit_action')} "
+            f"u_active={result.get('u_active')} p_active={result.get('p_active')} "
+            f"inputs_after_click={result.get('all_inputs_after_click')} "
+            f"meta={result.get('input_meta')} err={result.get('error')}"
+        )
+        if not result.get("ok"):
+            _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+            return 2
+    else:
+        log(f"Already logged in via existing browser_data (lobby_flow_id={bm.lobby_flow_id}, main_menu={mm_already})")
+
+    # Passively poll up to 35s for oauth2Login / MAIN_MENU visual confirmation
+    log(f"MITM proxy status: running={bm.mitm_server.is_running()} proxy_str={bm.mitm_server.proxy_str}")
+    poll_deadline = time.time() + 35.0
+    while time.time() < poll_deadline:
+        lobby_id = bm.lobby_flow_id
+        main_menu_ok, main_menu_diff = False, -1.0
+        try:
+            main_menu_ok, main_menu_diff = bm.automation.g_v.comp_temp(ImgTemp.MAIN_MENU)
+        except Exception as e:
+            log(f"MAIN_MENU template check warning: {type(e).__name__}: {e}")
+        log(f"Post-login poll: lobby_flow_id={lobby_id} main_menu={main_menu_ok} (diff={main_menu_diff:.1f})")
+        if lobby_id is not None or main_menu_ok:
+            log("Lobby indicator detected; waiting 5s to flush browser_data...")
+            time.sleep(5.0)
+            _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+            log(f"CRED_LOGIN_OK (lobby_flow_id={lobby_id}, main_menu={main_menu_ok}, diff={main_menu_diff:.1f})")
+            return 0
+        time.sleep(2.0)
+
+    _save_diagnostic_png(bm, args.exp_dir, "cred_login_result.png", args.display)
+    time.sleep(3.0)
+    log("CRED_LOGIN_PENDING_CHECK (no lobby_flow_id or MAIN_MENU after 25s)")
+    return 2
 
 
 def run_smoke_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
@@ -325,9 +712,15 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         active_start=args.active_start,
         active_end=args.active_end,
         min_remaining_min=args.min_remaining_min,
+        min_session_games=args.min_session_games,
+        max_session_games=args.max_session_games,
+        max_cooldown_min=args.max_cooldown_min,
+        start_jitter_max_min=args.start_jitter_max_min,
+        est_game_min=11.0 if args.game_mode == "4E" else 24.0,
     )
     rng = random.Random()
     configure_mc_env(args.mc_dir, args.chrome_exec)
+    _configure_mc_logger()
     svc.start_xvfb(args.display)
     if args.attach_vnc:
         svc.start_vnc(args.display, args.vnc_port)
@@ -340,7 +733,9 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     while True:
         now_dt = datetime.now()
         state = DailyState.load(state_path, now_dt)
-        allowed, reason, wait_sec = can_start_session(now_dt, state, cfg)
+        allowed, reason, wait_sec = can_start_session(
+            now_dt, state, cfg, rng=rng, state_path=state_path
+        )
         if not allowed:
             if time.time() - last_wait_log >= 600.0:
                 log(
@@ -355,6 +750,7 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         # --- Start one play session ---
         last_wait_log = 0.0
         session_start_ts = time.time()
+        session_game_cap, session_min_cap = plan_next_session(state, cfg, rng=rng)
         start_json_count = count_game_jsons(args.exp_dir)
         transition_games = 0
         was_in_game = False
@@ -363,13 +759,15 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         stop_reason = ""
         game_exc_count = 0
         last_seen_exc = None
+        cred_fallback_tried = False
 
         st = build_mc_settings(args, enable_automation=True, auto_join=True, ms_url=args.ms_url)
         bm = BotManager(st)
         svc.bm = bm
         bm.start()
         log(
-            f"Session STARTED | today={state.daily_games}/{cfg.max_daily_games} games, "
+            f"Session STARTED | session_cap={session_game_cap} games / {session_min_cap:.0f} min | "
+            f"today={state.daily_games}/{cfg.max_daily_games} games, "
             f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min"
         )
 
@@ -390,6 +788,38 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                 if game_exc_count >= 3:
                     write_attention(args.exp_dir, f"repeated game_exception: {cur_exc}", bm)
                     return 3
+
+            if (
+                not draining
+                and bm.lobby_flow_id is None
+                and not cred_fallback_tried
+                and (now_ts - session_start_ts) >= 20.0
+                and Path(args.creds_path).expanduser().exists()
+                and bm.browser.is_page_normal()
+            ):
+                if _is_majsoul_cn_login_ready(bm.browser.screen_shot()):
+                    cred_fallback_tried = True
+                    try:
+                        creds = load_creds(Path(args.creds_path))
+                        log(f"Login screen detected; attempting single-shot credential fallback for {mask_username(creds['username'])}")
+                        time.sleep(1.5)
+                        done = threading.Event()
+                        res: dict = {}
+                        bm.browser._action_queue.put(
+                            lambda c=creds, r=res, d=done: _run_cred_login_in_browser_thread(
+                                bm, c["username"], c["password"], r, d
+                            )
+                        )
+                        if done.wait(timeout=30.0):
+                            log(
+                                "Credential fallback summary: "
+                                f"ok={res.get('ok')} strategy={res.get('strategy')} "
+                                f"submit={res.get('submit_action')} err={res.get('error')}"
+                            )
+                        else:
+                            log("Credential fallback timed out waiting for browser thread (30s)")
+                    except Exception as e:
+                        log(f"Credential fallback error: {type(e).__name__}")
 
             if not draining and bm.lobby_flow_id is None and (now_ts - session_start_ts) > args.login_timeout_sec:
                 write_attention(
@@ -414,7 +844,13 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
 
             if not draining:
                 should_stop, why = should_stop_queuing(
-                    now_dt, session_start_ts, session_games, state, cfg
+                    now_dt,
+                    session_start_ts,
+                    session_games,
+                    state,
+                    cfg,
+                    session_game_cap=session_game_cap,
+                    session_min_cap=session_min_cap,
                 )
                 if should_stop:
                     draining = True
@@ -453,7 +889,8 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Linux Xvfb runner for Majsoul + LLM_Mahjong")
-    p.add_argument("--mode", choices=["login", "run", "smoke"], required=True)
+    p.add_argument("--mode", choices=["login", "cred-login", "run", "smoke"], required=True)
+    p.add_argument("--creds-path", default=str(DEFAULT_CREDS_PATH))
     p.add_argument("--mc-dir", default=DEFAULT_MC_DIR)
     p.add_argument("--bot-python", default=DEFAULT_BOT_PYTHON)
     p.add_argument("--ckpt", default=DEFAULT_CKPT)
@@ -471,14 +908,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--game-mode", default="4S", choices=["4E", "4S"])
     p.add_argument("--max-session-min", type=int, default=120)
     p.add_argument("--cooldown-min", type=int, default=60)
+    p.add_argument("--max-cooldown-min", type=int, default=150)
     p.add_argument("--cooldown-jitter-min", type=int, default=15)
+    p.add_argument("--min-session-games", type=int, default=4)
+    p.add_argument("--max-session-games", type=int, default=7)
+    p.add_argument("--start-jitter-max-min", type=int, default=30)
     p.add_argument("--max-daily-min", type=int, default=480)
     p.add_argument("--max-daily-games", type=int, default=30)
     p.add_argument("--active-start", default="09:30")
     p.add_argument("--active-end", default="23:00")
     p.add_argument("--min-remaining-min", type=int, default=25)
     p.add_argument("--drain-timeout-min", type=int, default=45)
-    p.add_argument("--login-timeout-sec", type=int, default=180)
+    p.add_argument("--login-timeout-sec", type=int, default=240)
     return p.parse_args()
 
 
@@ -498,6 +939,8 @@ def main() -> int:
     try:
         if args.mode == "login":
             return run_login_mode(args, svc)
+        if args.mode == "cred-login":
+            return run_cred_login_mode(args, svc)
         if args.mode == "smoke":
             return run_smoke_mode(args, svc)
         return run_schedule_mode(args, svc)

@@ -14,6 +14,7 @@ from schedule_policy import (  # noqa: E402
     DailyState,
     ScheduleConfig,
     can_start_session,
+    plan_next_session,
     record_session_end,
     should_stop_queuing,
 )
@@ -131,3 +132,123 @@ def test_window_end_triggers_graceful_stop():
     assert not stop
     stop, reason = should_stop_queuing(_dt(22, 35), _dt(21, 30).timestamp(), 1, st, cfg)
     assert stop and reason == "outside_active_window"
+
+
+def test_plan_next_session_and_per_session_stops():
+    cfg = ScheduleConfig(
+        min_session_games=4,
+        max_session_games=7,
+        min_session_min=65,
+        max_session_min=120,
+        max_daily_games=30,
+        max_daily_min=480,
+    )
+    rng = random.Random(42)
+    st = DailyState(date="2026-12-27")
+    for _ in range(20):
+        g_cap, m_cap = plan_next_session(st, cfg, rng=rng)
+        assert 4 <= g_cap <= 7
+        assert 65.0 <= m_cap <= 120.0
+
+    # Small tail avoids leaving a lonely 1-game session
+    st_tail = DailyState(date="2026-12-27", daily_games=25)
+    g_tail, _ = plan_next_session(st_tail, cfg, rng=rng)
+    assert g_tail == 5
+
+    # Per-session caps stop queuing cleanly
+    start_ts = _dt(10, 0).timestamp()
+    stop, why = should_stop_queuing(
+        _dt(10, 45), start_ts, 5, st, cfg, session_game_cap=5, session_min_cap=90.0
+    )
+    assert stop and why == "session_game_cap"
+
+    stop, why = should_stop_queuing(
+        _dt(11, 20), start_ts, 3, st, cfg, session_game_cap=7, session_min_cap=75.0
+    )
+    assert stop and why == "session_time_cap"
+
+
+def test_full_day_30_east_games_spread_naturally():
+    cfg = ScheduleConfig(
+        active_start="09:30",
+        active_end="23:00",
+        min_remaining_min=25,
+        max_session_min=120,
+        min_session_min=65,
+        cooldown_min=60,
+        max_cooldown_min=150,
+        cooldown_jitter_min=15,
+        min_session_games=4,
+        max_session_games=7,
+        max_daily_games=30,
+        max_daily_min=480,
+        start_jitter_max_min=30,
+        est_game_min=11.0,
+    )
+    rng = random.Random(20261227)
+    st = DailyState(date="2026-12-27")
+    now = _dt(9, 30)
+    sessions = []
+
+    while True:
+        ok, reason, wait_s = can_start_session(now, st, cfg, rng=rng)
+        if not ok:
+            if reason in ("before_active_window", "cooldown"):
+                now = now + timedelta(seconds=wait_s + 1)
+                continue
+            break
+        g_cap, m_cap = plan_next_session(st, cfg, rng=rng)
+        start_dt = now
+        games = 0
+        stop_reason = ""
+        while True:
+            games += 1
+            now = now + timedelta(minutes=11)
+            stop, why = should_stop_queuing(
+                now,
+                start_dt.timestamp(),
+                games,
+                st,
+                cfg,
+                session_game_cap=g_cap,
+                session_min_cap=m_cap,
+            )
+            if stop:
+                stop_reason = why
+                break
+        dur_sec = (now - start_dt).total_seconds()
+        cd_sec = record_session_end(
+            now.timestamp(), dur_sec, games, st, cfg, rng=rng, stop_reason=stop_reason
+        )
+        sessions.append((start_dt, now, games, dur_sec / 60.0, cd_sec / 60.0, stop_reason))
+
+    assert len(sessions) >= 4
+    assert sum(s[2] for s in sessions) <= 30
+    assert st.daily_active_sec <= 480 * 60
+    assert all(s[3] <= 120.0 for s in sessions)
+    assert all(s[4] >= 60.0 for s in sessions)
+    # Morning start & afternoon/evening coverage
+    assert sessions[0][0].hour < 11
+    assert sessions[-1][1].hour >= 18
+
+
+def test_daily_start_jitter_persists_and_resets(tmp_path):
+    path = str(tmp_path / "scheduler_state.json")
+    cfg = ScheduleConfig(
+        active_start="09:30",
+        active_end="23:00",
+        start_jitter_max_min=30,
+    )
+    st = DailyState.load(path, _dt(9, 0, day=27))
+    ok, reason, _ = can_start_session(_dt(9, 0, day=27), st, cfg, rng=random.Random(7), state_path=path)
+    assert not ok and reason == "before_active_window"
+    first_offset = st.daily_start_offset_min
+    assert first_offset is not None and 0.0 <= first_offset <= 30.0
+
+    # Reload same date keeps identical offset
+    st_same = DailyState.load(path, _dt(9, 15, day=27))
+    assert st_same.daily_start_offset_min == first_offset
+
+    # Next date resets offset to None until re-drawn
+    st_next = DailyState.load(path, _dt(9, 0, day=28))
+    assert st_next.daily_start_offset_min is None
