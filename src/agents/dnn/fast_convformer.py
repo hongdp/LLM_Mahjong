@@ -775,8 +775,16 @@ if _os.environ.get("FC_DEBUG"):
         def dbg(p, s):
             out = cfn(p, s)
             with torch.no_grad():
-                _ref_fp8 = bool(net.__dict__.get("_fast_convformer_cfg", {}).get("fp8", False))
-                ref = trunk_fast(net, p, s, use_triton=False, fp8=_ref_fp8)
+                _cfg = net.__dict__.get("_fast_convformer_cfg", {})
+                _ref_fp8 = bool(_cfg.get("fp8", False))
+                _ref_triton = bool(_cfg.get("triton_attn", False)) if _ref_fp8 else False
+                if _ref_fp8 and (p.shape[0] & 15):
+                    _pad = (-p.shape[0]) % 16
+                    _p_ref = torch.cat([p, p[:1].detach().expand(_pad, -1, -1)], dim=0)
+                    _s_ref = torch.cat([s, s[:1].detach().expand(_pad, -1)], dim=0)
+                    ref = trunk_fast(net, _p_ref, _s_ref, use_triton=_ref_triton, fp8=True)[:p.shape[0]]
+                else:
+                    ref = trunk_fast(net, p, s, use_triton=_ref_triton, fp8=_ref_fp8)
                 fin_o, fin_r = torch.isfinite(out).all().item(), torch.isfinite(ref).all().item()
                 d = float((out.float() - ref.float()).abs().max()) if fin_o and fin_r else float("nan")
             _stats["calls"] += 1
