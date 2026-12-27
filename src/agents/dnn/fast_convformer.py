@@ -775,7 +775,8 @@ if _os.environ.get("FC_DEBUG"):
         def dbg(p, s):
             out = cfn(p, s)
             with torch.no_grad():
-                ref = trunk_fast(net, p, s, use_triton=False, fp8=False)
+                _ref_fp8 = bool(net.__dict__.get("_fast_convformer_cfg", {}).get("fp8", False))
+                ref = trunk_fast(net, p, s, use_triton=False, fp8=_ref_fp8)
                 fin_o, fin_r = torch.isfinite(out).all().item(), torch.isfinite(ref).all().item()
                 d = float((out.float() - ref.float()).abs().max()) if fin_o and fin_r else float("nan")
             _stats["calls"] += 1
