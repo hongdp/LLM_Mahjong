@@ -1,6 +1,6 @@
 # exp136：Wave 2 — 后期单变量消融续训（`exp124 A 160→192M` 与 `256→288M m83_b21`）
 
-- **Date**: 2026-12-26 PST  **Status**: prereg（待 Wave 0 校准通过后发射）
+- **Date**: 2026-12-26 PST  **Status**: running（pod `3jf3yl1zvcc8iy`, BF16, `nomps`）
 - **Git**: `8624efd`（本地 worktree `claude/rl-model-defense-learning-8fb5c0`；通过 `git archive HEAD` 投递，**不 `git push`**）
 - **Env**: **RunPod Secure Cloud ONLY**（严禁上 Community！）：优先 `1× Secure RTX 4090 24GB`（`$0.89/h`，库存 `MEDIUM`）3 臂共卡；若 Wave 0 显存/速度不达标，回退 `1× Secure RTX 6000 Ada 48GB`（`$1.09/h`，库存 `LOW`）。仅 `22/tcp`，pod 上零凭据。
 - **Approval**: 用户 2026-12-26 批准 Wave 0–2 预算（`~$24–$28`）
@@ -42,7 +42,13 @@
 - **H0**：未达上述阈值。
 
 ## Progress
-- [2026-12-26 PST] 预注册创建；本地验证 `convformer_m_v3r_m83_b21` 兼容 `games_256000000.pt`（`widened=True, missing=['slot_riichi_tile.{weight,bias}', 'slot_riichi_red.{weight,bias}'], skipped=[], games=256000000`）。
+- [2026-12-26 17:18 PST] **Wave 0 校准（Secure RTX 4090 `3jf3yl1zvcc8iy`, `81.27.69.180:43603`, `$0.89/h`, `EUR-IS-2`, 11 cgroup vCPU, `torch 2.8.0+cu128`）**：
+  - 新 `riichi_rs` wheel 编译并回拉（`558K`, `engine_fingerprint=4ad20b5d55325e74`）。
+  - `BF16_GATE` PASS（`maxdiff=0.03202, max_dV=0.00781`）。
+  - `FP8_GATE` FAIL（初版与修复 `fast_convformer.py:778` 后 `maxdiff=0.2221 → 0.2118`，`rc=0`, 全 finite, `max_dV=0.02734`, `go_max=0.000664`）⇒ 本轮按计划切回 **BF16**。
+  - `3xM_nomps`（`cpu_t=3/arm`）：**`sum_wall=1,478.0 g/s` / `sum_clean=1,474.2 g/s`**（`B1a 445.2`, `B1b 442.0`, `B2 590.8`, 峰值显存 `14.28 GiB`, `0` spikes, `B1a ent=[0.025,0.025]`, `B2 widened_msg=true`）。
+  - `3xM_mps`：`1,070.8 g/s`（`19.17 GiB`），显著劣于 `nomps` ⇒ 弃用 MPS。
+- [2026-12-26 17:26 PST] **发射**：3 臂 BF16 `nomps`（`--cpu_threads 3/arm`, `expandable_segments:True`, `ckpt_every=1000`, pod 上零凭据）已启动，PID `8820/8821/8822`；实测 `19,606 / 24,564 MiB`、GPU `100%`。按 `B1a/B1b ≈ 445 g/s` 估总墙钟 `~19–20 h`（预计 `~$17.80`）。工作站 `pull_loop_exp136.sh`（PID `618503`）已写首个 `ok` 心跳；TensorBoard（PID `618209`, `:6006`）已挂 `_tb_qlearning/exp136_{B1a_ent_160-192M,B1b_vc01_160-192M,B2_m83b21_256-288M}_LIVE`。配置快照已落盘 `config_{B1a,B1b,B2}.json`。
 
 ## Results
 

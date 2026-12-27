@@ -57,6 +57,7 @@
 
 ## Progress
 - [2026-12-26 PST] 预注册创建，准备 Wave 0 校准脚本与 `repo.tgz`。
+- [2026-12-26 17:26 PST] **Wave 0-C 选型阻塞待决**：Community RTX 4090 库存变为 `NONE`；已批的 Community RTX 5000 Ada（`cuda>=12.8`, `$0.49/h`, 32 GB）当前仅 `vcpu>=4` 有货（`vcpu>=8` 与 `>=12` 均无货）；`vcpu>=8, cuda>=12.8` 现货替代为 `RTX 3090 Ti 24GB ($0.27/h)`、`RTX 5080 16GB ($0.39/h)`、`RTX PRO 5000 Blackwell 48GB ($0.82/h)`。同时已从 `exp136-w0-s` 回拉新 `riichi_rs` wheel（`558K`, `4ad20b5d55325e74`），后续 Wave 0-C/1 pod 可直接上传免编译。FP8 `FC_DEBUG` 在 `torch 2.8.0+cu128` 仍 `maxdiff=0.2118`（待查明原因或先跑 BF16）。
 
 ## Results
 
