@@ -118,7 +118,7 @@
   "oracle_blocks": 4,
   "reset_optimizer_every": 0,
   "fp8": true,
-  "cpu_threads": 10,
+  "cpu_threads": 5,
   "ckpt_every": 1000,
   "exp_dir": "/workspace/exp135_W2"
 }
