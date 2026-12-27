@@ -228,3 +228,81 @@ def test_opt_in_fp8_linear_finite_and_accurate():
             if p1.grad is None:
                 continue
             assert p2.grad is not None and torch.isfinite(p2.grad).all(), f"Non-finite fp8 grad on {n}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9),
+                    reason="Ada SM 8.9+ required for FP8")
+def test_delayed_fp8_calibration_and_autopad16():
+    """Delayed-scaling FP8 keeps state_dict untouched, updates scales in-place, auto-pads B%16!=0, and tracks BF16 grads."""
+    from src.agents.dnn.fast_convformer import fp8_scale_tensors, refresh_fp8_scales
+    torch.manual_seed(99)
+    net_ref = ZOO["convformer_m_v3r_m46"][0]().cuda()
+    net_fp8 = copy.deepcopy(net_ref)
+    keys_before = set(net_fp8.state_dict().keys())
+    enable_fast_convformer(net_fp8, compile=True, triton_attn=True, unified_compile=True, fp8=True)
+    assert set(net_fp8.state_dict().keys()) == keys_before
+    scales = fp8_scale_tensors(net_fp8)
+    assert len(scales) == 3 * 2 * len(net_fp8.blocks)
+
+    P_cal, S_cal, M_cal = _make_inputs(net_ref, 256, device="cuda", uint8=True, seed=7)
+    info = refresh_fp8_scales(
+        net_fp8, P_cal, S_cal, M_cal,
+        loss_fn=lambda lg, v: lg.float().mean() + v.float().mean(),
+        max_rows=256,
+    )
+    assert info["x_max"] > 0 and info["w_max"] > 0 and info["go_max"] > 0
+    assert info["layers"] == "proj_ffn2"
+    # In-place scale tensor identities stay stable
+    assert all(a is b for a, b in zip(scales, fp8_scale_tensors(net_fp8)))
+
+    # ref_batch scaling: calibrating 256 rows with ref_batch=4096 shrinks sgo by ~16x vs ref_batch=256
+    net_r256 = copy.deepcopy(net_ref)
+    net_r4096 = copy.deepcopy(net_ref)
+    enable_fast_convformer(net_r256, compile=False, fp8=True)
+    enable_fast_convformer(net_r4096, compile=False, fp8=True)
+    _lfn = lambda lg, v: lg.float().mean() + v.float().mean()
+    refresh_fp8_scales(net_r256, P_cal, S_cal, M_cal, loss_fn=_lfn, max_rows=256, ref_batch=256)
+    refresh_fp8_scales(net_r4096, P_cal, S_cal, M_cal, loss_fn=_lfn, max_rows=256, ref_batch=4096)
+    sgo_256 = float(fp8_scale_tensors(net_r256)[2].item())
+    sgo_4096 = float(fp8_scale_tensors(net_r4096)[2].item())
+    ratio = sgo_256 / max(sgo_4096, 1e-12)
+    assert 12.0 < ratio < 20.0, f"Unexpected ref_batch sgo ratio: {ratio:.2f} ({sgo_256} vs {sgo_4096})"
+
+    # Opt-in fp8_layers="all" builds 3*4*blocks scales and stays finite
+    net_all = copy.deepcopy(net_ref)
+    enable_fast_convformer(net_all, compile=False, fp8=True, fp8_layers="all")
+    assert len(fp8_scale_tensors(net_all)) == 3 * 4 * len(net_all.blocks)
+    refresh_fp8_scales(net_all, P_cal, S_cal, M_cal, loss_fn=_lfn, max_rows=256, ref_batch=256)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        al, av = net_all.forward_with_value(P_cal, S_cal, M_cal)
+        (al.float().mean() + av.float().mean()).backward()
+    assert torch.isfinite(al).all() and torch.isfinite(av).all()
+
+    # Auto %16 padding across odd/even batches matches manually padded batch
+    for B in (1, 7, 16, 17, 63, 64, 257, 512):
+        P, S, M = _make_inputs(net_ref, B, device="cuda", uint8=True, seed=400)
+        rem = B & 15
+        pad = (16 - rem) & 15
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            fl, fv = net_fp8.forward_with_value(P, S, M)
+            assert torch.isfinite(fl).all() and torch.isfinite(fv).all()
+            if pad:
+                P_p = torch.cat([P, P[:1].expand(pad, -1, -1)], dim=0)
+                S_p = torch.cat([S, S[:1].expand(pad, -1)], dim=0)
+                M_p = torch.cat([M, M[:1].expand(pad, -1)], dim=0)
+                pl, pv = net_fp8.forward_with_value(P_p, S_p, M_p)
+                assert torch.equal(fl, pl[:B]) and torch.equal(fv, pv[:B])
+
+    # Gradient cosine vs BF16 after calibration
+    P_g, S_g, M_g = _make_inputs(net_ref, 512, device="cuda", uint8=True, seed=500)
+    net_ref.zero_grad(set_to_none=True)
+    net_fp8.zero_grad(set_to_none=True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        rl, rv = net_ref.forward_with_value(P_g.float().div_(20.0), S_g, M_g)
+        (rl.float().mean() + 0.5 * rv.float().pow(2).mean()).backward()
+        fl, fv = net_fp8.forward_with_value(P_g, S_g, M_g)
+        (fl.float().mean() + 0.5 * fv.float().pow(2).mean()).backward()
+    g_ref = torch.cat([p.grad.float().reshape(-1) for p in net_ref.parameters() if p.grad is not None])
+    g_f8 = torch.cat([p.grad.float().reshape(-1) for p in net_fp8.parameters() if p.grad is not None])
+    cos = torch.nn.functional.cosine_similarity(g_ref[None], g_f8[None]).item()
+    assert cos > 0.99, f"Delayed FP8 grad cosine too low: {cos}"

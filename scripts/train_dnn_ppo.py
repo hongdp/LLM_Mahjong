@@ -469,6 +469,8 @@ def main():
     ap.add_argument("--reset_optimizer_every", type=int, default=0,
                     help="exp107: discard the Adam moments every N games (counted from the run's first "
                          "iteration; 0 = off). Combine with --reset_optimizer for a reset at the start too")
+    ap.add_argument("--fp8", action="store_true",
+                    help="Matched-precision delayed-scaling Ada FP8 (SM 8.9+) for ConvFormer46/v2 rollout + update")
     ap.add_argument("--ckpt_every", type=int, default=25,
                     help="also snapshot every N iterations, so a restart "
                          "never loses more than that")
@@ -727,11 +729,20 @@ def main():
         save("games_0", 0)
     net.value_detach = bool(args.value_detach)
     _is_cf = any(c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(net).__mro__)
+    if args.fp8:
+        from src.agents.dnn.fast_convformer import _supports_fp8 as _sfp8
+        if not _is_cf or not (args.fast_trunk or args.compile):
+            raise SystemExit("--fp8 requires a ConvFormer arch with --fast_trunk or --compile")
+        if not (args.bf16_rollout and args.amp_update and dev.type == "cuda"):
+            raise SystemExit("--fp8 enforces matched FP8+FP8 precision: requires --bf16_rollout, --amp_update, and CUDA")
+        if not _sfp8():
+            raise SystemExit("--fp8 requires Ada SM 8.9+ GPU with torch._scaled_mm")
     if (args.fast_trunk or args.compile) and _is_cf:
         # bench 2026-10-31: math-preserving fast ConvFormer trunk (batched suit conv + SDPA + optional compile)
-        from src.agents.dnn.fast_convformer import enable_fast_convformer
-        enable_fast_convformer(net, compile=args.compile)
-        print(f"🚀 fast ConvFormer trunk{' + torch.compile' if args.compile else ''}", flush=True)
+        from src.agents.dnn.fast_convformer import enable_fast_convformer, fp8_scale_tensors, refresh_fp8_scales
+        enable_fast_convformer(net, compile=args.compile, fp8=args.fp8)
+        print(f"🚀 fast ConvFormer trunk{' + torch.compile' if args.compile else ''}"
+              f"{' + FP8 (delayed)' if args.fp8 else ''}", flush=True)
     elif args.fast_trunk or args.compile:
         from src.agents.dnn.net import enable_fast_trunk
         if not (hasattr(net, "stem") and hasattr(net, "blocks") and hasattr(net, "scalar_fc")):
@@ -786,11 +797,12 @@ def main():
         if (args.fast_trunk or args.compile) and any(
                 c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(actor).__mro__):
             from src.agents.dnn.fast_convformer import enable_fast_convformer as _efc
-            _efc(actor, compile=args.compile)
+            _efc(actor, compile=args.compile, fp8=args.fp8)
         actor.eval()
         _ln = dict(net.named_parameters()); _lb = dict(net.named_buffers())
         _apairs = ([(p_, _ln[n_]) for n_, p_ in actor.named_parameters()]
-                   + [(b_, _lb[n_]) for n_, b_ in actor.named_buffers()])
+                   + [(b_, _lb[n_]) for n_, b_ in actor.named_buffers()]
+                   + (list(zip(fp8_scale_tensors(actor), fp8_scale_tensors(net))) if args.fp8 else []))
         _aex = _cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="rollout")
         _astream = torch.cuda.Stream(device=dev, priority=-1)   # rollout is the critical path: let its kernels jump the update queue
 
@@ -830,13 +842,13 @@ def main():
         if (args.fast_trunk or args.compile) and any(
                 c.__name__ in ("ConvFormer", "ConvFormer46", "ConvFormer46v2") for c in type(_sactor).__mro__):
             from src.agents.dnn.fast_convformer import enable_fast_convformer as _efc2
-            _efc2(_sactor, compile=args.compile)
+            _efc2(_sactor, compile=args.compile, fp8=args.fp8)
         _sactor.eval()
         _an = [n_ for n_, _ in _sactor.named_parameters()] + [n_ for n_, _ in _sactor.named_buffers()]
         _ln2 = [n_ for n_, _ in net.named_parameters()] + [n_ for n_, _ in net.named_buffers()]
         if _an != _ln2:
             raise SystemExit("--stream_rollout: actor/learner parameter lists differ")
-        _lparams = list(net.parameters()) + list(net.buffers())
+        _lparams = list(net.parameters()) + list(net.buffers()) + (fp8_scale_tensors(net) if args.fp8 else [])
         _mbox = WeightMailbox(_lparams)
         _stream = StreamActor(_sactor, _mbox, lambda: dict(cfg), dup_k=args.dup_k, games_per_iter=args.games_per_iter,
                               first_iter=start_games // args.games_per_iter + 1,
@@ -847,6 +859,60 @@ def main():
               flush=True)
         import faulthandler as _fh, signal as _sig
         _fh.register(_sig.SIGUSR1, all_threads=True)    # `kill -USR1 <pid>` dumps every thread's stack
+    if args.fp8:
+        import riichi_rs as _rr_cal
+        _ev_cal = cfg.get("encoder_variant") or getattr(net, "encoder_variant", "v3r")
+        _env_cal = _rr_cal.VecEnv(list(range(1, 33)), 32, 0.995, False, 1.0, True, _ev_cal)
+        _ps_c, _ss_c, _ms_c = [], [], []
+        _p_fb, _s_fb, _m_fb = None, None, None
+        for _step_c in range(40):
+            if _env_cal.done():
+                break
+            _pc, _sc, _mc = _env_cal.observe()[:3]
+            if _pc.shape[0] > 0:
+                if _p_fb is None:
+                    _p_fb, _s_fb, _m_fb = _pc.copy(), _sc.copy(), _mc.copy()
+                if _step_c >= 8 and sum(len(x) for x in _ps_c) < 256:
+                    _ps_c.append(_pc.copy()); _ss_c.append(_sc.copy()); _ms_c.append(_mc.copy())
+                _acts_c = _mc.argmax(axis=1).tolist()
+                _env_cal.step(_acts_c, [0.0] * len(_acts_c))
+            else:
+                _env_cal.step([], [])
+        if _ps_c:
+            _p_cal_np = np.concatenate(_ps_c, axis=0)[:256]
+            _s_cal_np = np.concatenate(_ss_c, axis=0)[:256]
+            _m_cal_np = np.concatenate(_ms_c, axis=0)[:256]
+        else:
+            _p_cal_np, _s_cal_np, _m_cal_np = _p_fb[:256], _s_fb[:256], _m_fb[:256]
+        if _is_m46_family:
+            from src.agents.dnn import m46_native as _m46_cal
+            from src.agents.dnn.rust_rollout import _m46_first_mask as _fm_cal
+            _called_c = _m46_cal.called_from_planes(_p_cal_np)
+            _m_cal_np = _fm_cal(_m46_cal, _m_cal_np, _called_c, int(getattr(net, "action_dim", 46)))
+        _P_cal = torch.from_numpy(_p_cal_np).to(dev).view(_p_cal_np.shape[0], -1, 34)
+        _S_cal = torch.from_numpy(_s_cal_np).to(dev)
+        _M_cal = torch.from_numpy(_m_cal_np).to(dev).bool()
+        _nc = int(_P_cal.shape[0])
+        _gen_cal = torch.Generator(device=dev).manual_seed(0)
+        _cal_a0 = _M_cal.float().argmax(dim=1)
+        _cal_adv0 = torch.randn(_nc, generator=_gen_cal, device=dev).clamp(-5.0, 5.0)
+        _cal_ret0 = torch.randn(_nc, generator=_gen_cal, device=dev) * 5.0
+
+        def _init_cal_loss(lg_, v_):
+            _old0 = torch.log_softmax(lg_.detach().float(), 1).gather(1, _cal_a0[:, None]).squeeze(1)
+            pg_, vl_, en_, _ = _ppo_terms_core(lg_, v_, _cal_a0, _old0, _cal_adv0, _cal_ret0, _clip_eps)
+            return pg_ + args.value_coef * vl_ - ent_alpha * en_
+
+        _f8_init = refresh_fp8_scales(net, _P_cal, _S_cal, _M_cal, loss_fn=_init_cal_loss,
+                                      max_rows=256, ref_batch=args.batch)
+        if _mbox is not None:
+            _mbox.publish(_lparams)
+        elif actor is not None:
+            with torch.no_grad():
+                for pa_, pl_ in zip(fp8_scale_tensors(actor), fp8_scale_tensors(net)):
+                    pa_.copy_(pl_)
+        print(f"🧮 FP8 initial scale calibration: {_f8_init}", flush=True)
+        del _env_cal, _ps_c, _ss_c, _ms_c, _p_fb, _s_fb, _m_fb, _P_cal, _S_cal, _M_cal, _cal_a0, _cal_adv0, _cal_ret0
     if args.rollout_values and (args.engine != "rust" or not _is_m46_family):
         raise SystemExit("--rollout_values is wired for --engine rust with a 46/83-slot arch only (exp124)")
     shaping_sched = []
@@ -1090,7 +1156,8 @@ def main():
         pk("concat_h2d")
         with torch.no_grad():
             probe = idx_keep[torch.randperm(n_eff, device=dev)[:2048]]
-            lp0 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
+            with torch.autocast("cuda", torch.bfloat16, enabled=bool(args.fp8 and args.bf16_rollout and dev.type == "cuda")):
+                lp0 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
             s0 = torch.where(torch.isfinite(lp0), lp0, torch.zeros_like(lp0))
             ent_before = float(-(lp0.exp() * s0).sum(1).mean())
             # V(s) for the whole batch under the SAMPLING policy
@@ -1441,6 +1508,19 @@ def main():
             if stop:
                 break
 
+        if args.fp8 and n_eff > 0 and (_stream is None or (it % _slog_every == 0)):
+            _cal_idx = order[:min(256, n_eff)]
+            _cal_acts, _cal_old, _cal_adv, _cal_ret = acts[_cal_idx], old_lp[_cal_idx], adv[_cal_idx], rets[_cal_idx]
+
+            def _cal_loss_fn(lg_, v_):
+                pg_, vl_, en_, _ = _ppo_terms_core(lg_, v_, _cal_acts, _cal_old, _cal_adv, _cal_ret, _clip_eps)
+                return pg_ + args.value_coef * vl_ - ent_alpha * en_
+
+            refresh_fp8_scales(net, _p_slice(_cal_idx), scal[_cal_idx], mask[_cal_idx],
+                               loss_fn=_cal_loss_fn, max_rows=256, ref_batch=_mb)
+            if _mbox is not None:
+                _mbox.publish(_lparams)
+
         if ocrit is not None:
             ocrit.train()
             o_loss_sum = torch.zeros((), device=dev); o_steps = 0
@@ -1459,7 +1539,8 @@ def main():
             ocrit.eval(); o_stats["loss"] = float(o_loss_sum / max(o_steps, 1))
         with torch.no_grad():
             net.eval()
-            lp1 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
+            with torch.autocast("cuda", torch.bfloat16, enabled=bool(args.fp8 and args.bf16_rollout and dev.type == "cuda")):
+                lp1 = torch.log_softmax(_ffloor(net(_p_slice(probe), scal[probe], mask[probe]), fold_floor_now), 1)
             s1 = torch.where(torch.isfinite(lp1), lp1, torch.zeros_like(lp1))
             ent_after = float(-(lp1.exp() * s1).sum(1).mean())
             fin01 = torch.isfinite(lp0) & torch.isfinite(lp1)

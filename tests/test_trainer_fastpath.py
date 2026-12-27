@@ -316,6 +316,46 @@ class TestTrainerCLISmoke(unittest.TestCase):
                 self.assertGreaterEqual(len(rows), 1)
                 self.assertFalse(os.path.exists(log_path + ".tmp"))
 
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
+                         "Ada SM 8.9+ required for FP8")
+    def test_cli_fp8_matched_and_guard(self):
+        py = sys.executable
+        base = [
+            py, "scripts/train_dnn_ppo.py",
+            "--arch", "convformer_m_v3r_m46", "--engine", "rust",
+            "--workers", "1", "--games_per_worker", "64",
+            "--dup_k", "4", "--games_per_iter", "128", "--total_games", "256",
+            "--batch", "256", "--grad_accum", "1", "--ppo_epochs", "1",
+            "--gae_lambda", "0.95", "--rollout_values", "--m46_one_forward",
+            "--fast_trunk", "--compile", "--compile_loss", "--fused_adam", "--uint8_pack",
+            "--fp8", "--ckpt_every", "99999",
+        ]
+        # Guard: mismatched precision must fail cleanly
+        with tempfile.TemporaryDirectory() as d:
+            p_no_bf = subprocess.run(base + ["--exp_dir", d, "--amp_update"], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(p_no_bf.returncode, 0)
+            p_no_amp = subprocess.run(base + ["--exp_dir", d, "--bf16_rollout"], capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(p_no_amp.returncode, 0)
+        # Matched FP8+FP8 across sync, async, stream
+        for mode, extra in (
+            ("sync", []),
+            ("async", ["--async_rollout"]),
+            ("stream", ["--stream_rollout", "--stream_chunk_games", "64", "--stream_block_games", "256"]),
+        ):
+            with tempfile.TemporaryDirectory() as d:
+                cmd = base + ["--exp_dir", d, "--bf16_rollout", "--amp_update"] + extra
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+                self.assertEqual(proc.returncode, 0, f"fp8 {mode} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                self.assertIn("FP8 (delayed)", proc.stdout)
+                import re
+                _m = re.search(r"'go_max':\s*([0-9.eE+-]+)", proc.stdout)
+                self.assertIsNotNone(_m, f"Missing go_max in stdout:\n{proc.stdout}")
+                self.assertGreater(float(_m.group(1)), 0.0, f"Initial FP8 go_max must be > 0:\n{proc.stdout}")
+                rows = json.load(open(os.path.join(d, "train_log.json")))
+                self.assertGreaterEqual(len(rows), 1)
+                for r in rows:
+                    self.assertTrue(np.isfinite(r["approx_kl"]) and r["approx_kl"] < 0.05)
+
 
 if __name__ == "__main__":
     unittest.main()

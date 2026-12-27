@@ -154,6 +154,22 @@ Measured **after octopus-merging all 5 swarm branches** (`4a61493` + 3 merge nit
 - **`ConvFormer46v2` (`m83_b21`) warm-starts cleanly from `exp124 @ 256M`** with zero missing/fresh keys and negligible runtime overhead (`~0–5%`).
 - **`async` vs `stream` at `K=1024, chunk=512`**: `async` wins slightly on throughput and saves `1.5–3.0 GiB` VRAM on RTX 4080, while `stream` cuts `M` `approx_kl` by `2.5×`.
 
+### 3D. Delayed-Scaling Matched-Precision Ada FP8 (`--fp8`, `proj_ffn2` Default) `[MEASURED]` (`bench_fp8_delayed_20261226_151500`)
+
+Pure-PyTorch Inductor-fusable delayed-scaling `float8_e4m3fn` (`use_fast_accum=False`, default `fp8_layers="proj_ffn2"`, external `B % 16` pad, startup mid-game backward calibration + `ref_batch=_mb` `sgo` scaling, `48/48` pytest green; **ACCEPT & PASS**):
+
+| Model / Mode | BF16 `wall_gps` | FP8 `wall_gps` (`clean`, `sp`) | `clean` vs BF16 | `approx_kl` (BF16 → FP8) | Peak VRAM (BF16 → FP8) |
+|---|---:|---:|---:|---:|---:|
+| `M fast_sync` | `330.3` (clean `479–502`) | **`483.0`** (`479.2`, `0`) | ~flat | `0.00035 → 0.00092` | `6.68 → 6.44 GiB` |
+| `M async` | `536.1` | `430.3` (**`565.4`**, `1`) | **`+5.5%`** | `0.00131 → 0.00178` | `7.24 → 6.72 GiB` |
+| `M m83_b21 async` | `553.5` | `309.4` (**`555.6`**, `0`†) | `+0.4%` | `0.00094 → 0.00242` | `7.16 → 6.64 GiB` |
+| `XL fast_sync (ga=2)` | `174.7` | `170.4` (**`184.4`**, `1`) | **`+5.6%`** | `0.00078 → 0.00103` | `9.96 → 9.40 GiB` |
+| `XL async (ga=2)` | `195.0` | `159.0` (**`199.3`**, `1`) | **`+2.2%`** | `0.00211 → 0.00306` | `10.34 → 9.94 GiB` |
+| **`XL stream (ga=2)`** | `187.2` | **`198.4`** (`196.6`, `0`) | **`+6.0%`** | `0.00307 → 0.00326` | **`13.30 → 12.12 GiB`** |
+
+- **Quality**: 20k dup `M 0.50172±0.00243` (`1,412 g/s`, **`+19%`** vs dynamic FP8), `XL 0.50333±0.00219` (`688 g/s`, **`+20%`**); `M ppo_full cos_all=0.9988` (`Bs 0.98×`), `XL ppo_full 0.9899` (`cos_pol 0.9992`, `Bs 0.89×`), `XL pg_only 0.9945` (`Bs 1.06×`).
+- **Honest Roofline note**: At `D=160/288`, models remain memory-bandwidth-bound on RTX 4080, so delayed FP8 yields a modest `+2%–6%` E2E gain (not the earlier optimistic `1.15–1.30×` fused-epilogue projection); **single-GPU dual-arm packing** and **wider `D=256/384` architectures** are being benchmarked in `bench_multiarm_and_wide_20261226_163500`.
+
 ---
 
 ## 4. Pillar 2 — Cloud Hardware `$/TFLOP` & Multi-vCPU Unlock (`S_hw`)
@@ -231,5 +247,5 @@ Scaling ratios calibrated directly against empirical repo invoices (`RTX 3090 = 
 2. **Low-cost cloud probe (`~$0.50–$1.00`)**: 4-min real-training bench on **Secure RTX 4000 Ada (`$0.28/h`)**, **Secure RTX 6000 Ada (`$0.77/h`)**, and gated **Community RTX 3090 (`$0.22/h`) / 4090 (`$0.34/h`)**.
 3. **Re-launch `exp134` (`XL 64M → 192M`)** on **Secure RTX 6000 Ada** (or **Secure RTX 4000 Ada** if budget-constrained) with `--grad_accum=2 --uint8_pack` — **projected `~$87` total** on 6000 Ada (`1.95×` cheaper than original `$155+` estimate, zero OOM!).
 4. **Cheap `0→32M` `M` A/Bs on gated Community 3090 (`~$3.20` per 32M arm!)**: test `ppo_epochs=2`, `dup_k=4`, entropy anneal + partial `value_coef` down-weight, and `ConvFormer46v2` (`mortal83` + `b21`).
-5. **Engineering follow-up for final `1.15–1.30×`**: Replace dynamic per-tensor FP8 `amax`/dual-quant in `fast_convformer.py` with **delayed-scaling / fused epilogue FP8** (or wider `D >= 512` Chinchilla rungs).
+5. **Completed (`bench_fp8_delayed_20261226_151500`)**: Pure-PyTorch Inductor-fusable delayed-scaling Ada FP8 (`--fp8`, default `fp8_layers="proj_ffn2"`) shipped and validated (`+2%–6%` E2E on narrow `D=160/288`, `+19–20%` pure inference, `0.4–1.2 GiB` VRAM saved). Further FP8 uplift requires wider `D >= 384` architectures or custom fused CUTLASS/TE backward kernels.
 6. **Update `docs/runpod_cost_and_ops.md`** with verified default SKUs & automated 5-gate Community launcher.

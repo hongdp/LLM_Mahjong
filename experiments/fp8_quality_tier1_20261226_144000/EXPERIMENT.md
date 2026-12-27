@@ -85,6 +85,8 @@
 
 **Scope**: 动态 per-tensor `float8_e4m3fn` (`use_fast_accum=False`)、`M_256M` & `XL_64M` 成熟权重、RTX 4080 (`sm_89`)、`PyTorch 2.12.0+cu130`。**Voided if**: 延迟缩放（history amax）或 `use_fast_accum=True` 在长程 RL 中出现动态范围溢出/累积漂移，需另行做云端 `0→32M` `FP8+FP8` vs `BF16+BF16` 对照 A/B 终审。
 
+> **2026-12-26 范围细化（混杂披露）**：事后诊断（`bench_fp8_delayed_20261226_151500`）发现本探针使用的旧版 `_lin` 检查 `x.dtype in (bf16, fp16)`，而 `LayerNorm` 在 bf16 autocast 下输出 `float32`，因此 **`blk.qkv` 与 `blk.ffn[0]` 当时实际运行在 BF16、只有 `blk.proj` 与 `blk.ffn[2]` 走了 FP8**。这与最终落地的生产默认 `fp8_layers="proj_ffn2"` 恰好完全一致；全 4 层 FP8 在 `M_256M` 上对离群值更敏感且更慢。
+
 ## Artifacts
 | Path | Description |
 |---|---|

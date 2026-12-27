@@ -16,10 +16,16 @@ Key optimizations (all state_dict-preserving):
        in SRAM/registers with exp2/log2 SFU instructions (~2x faster than Cutlass 64x64 FMHA).
      - Wrapped in torch.library.custom_op for zero graph breaks under torch.compile(dynamic=True).
      - Automatically falls back to F.scaled_dot_product_attention on CPU, fp32/fp64, or other shapes.
-  4. Optional opt-in Ada FP8 (fp8=True) via torch._scaled_mm (float8_e4m3fn) with dynamic per-tensor
-     scaling for block linear projections (qkv, proj, ffn) on SM 8.9+ GPUs.
+  4. Optional opt-in matched-precision Ada FP8 (fp8=True) via pure-PyTorch delayed-scaling
+     torch._scaled_mm (float8_e4m3fn, SM 8.9+). Pure-PyTorch quant/transpose lets TorchInductor
+     fuse quant and bias into _scaled_mm. Default fp8_layers="proj_ffn2" keeps ln1->qkv and
+     ln2->ffn0 in BF16 (avoiding LayerNorm fp32 outlier sensitivity and preserving fusion speed)
+     while running blk.proj and blk.ffn[2] (largest 4D activation) in FP8. Auto-pads B to a
+     multiple of 16 outside torch.compile so 100% of rollout & update calls run true FP8 with
+     zero silent BF16 fallback and one clean Inductor graph (no CantSplit).
 
-The compiled callable and capability flags live in the instance __dict__, so checkpoints are untouched.
+The compiled callable, capability flags, and delayed-FP8 scale buffers live in the instance
+__dict__, so checkpoints (state_dict) are untouched.
 """
 import math
 import os as _os
@@ -389,261 +395,281 @@ def _relbias_attn(qkv: torch.Tensor, bias: torch.Tensor, use_triton: bool = True
     return y.transpose(1, 2).reshape(B, L, H * dh)
 
 
-# ---- Opt-in Ada FP8 Linear (torch._scaled_mm, float8_e4m3fn) via custom_op for zero graph breaks ----
-
-if _HAS_TRITON:
-    @triton.jit
-    def _fp8_quant_1d_kernel(X, Scale, Out, N, BLOCK: tl.constexpr):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < N
-        inv_s = 1.0 / tl.load(Scale).to(tl.float32)
-        v = tl.load(X + offs, mask=mask, other=0.0).to(tl.float32) * inv_s
-        v = tl.maximum(tl.minimum(v, 448.0), -448.0)
-        tl.store(Out + offs, v.to(tl.float8e4nv), mask=mask)
-
-    @triton.jit
-    def _fp8_quant_dual_kernel(
-        X, Scale, Out, OutT, M, N,
-        sxm, sxn, som, son, stm, stn,
-        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
-        WRITE_T: tl.constexpr,
-    ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
-        mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
-        inv_s = 1.0 / tl.load(Scale).to(tl.float32)
-        v = tl.load(X + offs_m[:, None] * sxm + offs_n[None, :] * sxn, mask=mask, other=0.0).to(tl.float32) * inv_s
-        v = tl.maximum(tl.minimum(v, 448.0), -448.0).to(tl.float8e4nv)
-        tl.store(Out + offs_m[:, None] * som + offs_n[None, :] * son, v, mask=mask)
-        if WRITE_T:
-            tl.store(OutT + offs_n[None, :] * stm + offs_m[:, None] * stn, v, mask=mask)
+# ---- Opt-in Matched-Precision Delayed-Scaling Ada FP8 (torch._scaled_mm, float8_e4m3fn) ----
 
 
-def _quant_fp8(t: torch.Tensor, write_t: bool = False):
-    """Quantize 2D [M, K] tensor to float8_e4m3fn with zero fp32 full-tensor temp."""
-    M, K = t.shape
-    scale = t.detach().abs().amax().float().clamp(min=1e-12) * (1.0 / _FP8_MAX)
-    out = torch.empty((M, K), device=t.device, dtype=torch.float8_e4m3fn)
-    out_t = torch.empty((K, M), device=t.device, dtype=torch.float8_e4m3fn) if write_t else None
-    if _HAS_TRITON and t.is_cuda:
-        if write_t:
-            grid = (triton.cdiv(M, 32), triton.cdiv(K, 32))
-            _fp8_quant_dual_kernel[grid](
-                t, scale, out, out_t, M, K,
-                t.stride(0), t.stride(1), out.stride(0), out.stride(1),
-                out_t.stride(0), out_t.stride(1),
-                BLOCK_M=32, BLOCK_N=32, WRITE_T=True, num_warps=4,
-            )
-        else:
-            n = M * K
-            t_flat = t.contiguous().view(-1)
-            _fp8_quant_1d_kernel[(triton.cdiv(n, 1024),)](
-                t_flat, scale, out.view(-1), n, BLOCK=1024, num_warps=4,
-            )
-    else:
-        q = (t.float() / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
-        out.copy_(q)
-        if write_t:
-            out_t.copy_(q.t())
-    return out, out_t, scale
+class _FP8LinearDelayed(torch.autograd.Function):
+    """Inductor-fusable delayed-scaling FP8 linear (pure PyTorch ops, no custom_op barrier)."""
 
-
-@torch.library.custom_op("convformer::fp8_linear_fwd", mutates_args=())
-def _fp8_linear_fwd_op(
-    x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor], need_bwd: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]:
-    orig_shape = x.shape
-    x2 = x.reshape(-1, orig_shape[-1])
-    M, K = x2.shape
-    N = w.shape[0]
-    use_fp8 = (
-        x2.is_cuda
-        and x2.dtype in (torch.bfloat16, torch.float16)
-        and (M % 16 == 0) and (K % 16 == 0) and (N % 16 == 0)
-    )
-    if not use_fp8:
-        out = F.linear(x2, w.to(x2.dtype), b.to(x2.dtype) if b is not None else None).reshape(*orig_shape[:-1], N)
-        return (
-            out,
-            x2.clone() if need_bwd else torch.empty((0,), device=x.device, dtype=torch.float32),
-            torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn),
-            torch.empty((0,), device=x.device, dtype=torch.float32),
-            torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn),
-            torch.empty((0,), device=x.device, dtype=torch.float32),
-            False,
-        )
-
-    x_fp8, x_t_fp8, sx = _quant_fp8(x2, write_t=need_bwd)
-    w_fp8, w_t_fp8, sw = _quant_fp8(w, write_t=need_bwd)
-
-    out = torch._scaled_mm(
-        x_fp8, w_fp8.t(),
-        scale_a=sx, scale_b=sw,
-        out_dtype=x2.dtype,
-        use_fast_accum=False,
-    )
-    if b is not None:
-        out = out + b.to(out.dtype)
-    out = out.reshape(*orig_shape[:-1], N)
-    if not need_bwd:
-        return (
-            out,
-            torch.empty((0,), device=x.device, dtype=torch.float32),
-            torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn),
-            torch.empty((0,), device=x.device, dtype=torch.float32),
-            torch.empty((0,), device=x.device, dtype=torch.float8_e4m3fn),
-            torch.empty((0,), device=x.device, dtype=torch.float32),
-            True,
-        )
-    return out, torch.empty((0,), device=x.device, dtype=torch.float32), x_t_fp8, sx, w_t_fp8, sw, True
-
-
-@_fp8_linear_fwd_op.register_fake
-def _(x: torch.Tensor, w: torch.Tensor, b: Optional[torch.Tensor], need_bwd: bool):
-    N = w.shape[0]
-    out = x.new_empty((*x.shape[:-1], N))
-    M = x.numel() // x.shape[-1] if x.ndim > 0 else 0
-    K = x.shape[-1] if x.ndim > 0 else 0
-    use_fp8 = (
-        x.is_cuda
-        and x.dtype in (torch.bfloat16, torch.float16)
-        and (M % 16 == 0) and (K % 16 == 0) and (N % 16 == 0)
-    )
-    e8 = x.new_empty((0,), dtype=torch.float8_e4m3fn)
-    e32 = x.new_empty((0,), dtype=torch.float32)
-    if use_fp8 and need_bwd:
-        return (
-            out,
-            e32,
-            x.new_empty((K, M), dtype=torch.float8_e4m3fn),
-            x.new_empty((), dtype=torch.float32),
-            w.new_empty((K, N), dtype=torch.float8_e4m3fn),
-            w.new_empty((), dtype=torch.float32),
-            True,
-        )
-    if (not use_fp8) and need_bwd:
-        return out, x.new_empty((M, K)), e8, e32, e8, e32, False
-    return out, e32, e8, e32, e8, e32, bool(use_fp8)
-
-
-@torch.library.custom_op("convformer::fp8_linear_bwd", mutates_args=())
-def _fp8_linear_bwd_op(
-    grad_out: torch.Tensor,
-    x_save: torch.Tensor,
-    w_orig: torch.Tensor,
-    x_t_fp8: torch.Tensor,
-    sx: torch.Tensor,
-    w_t_fp8: torch.Tensor,
-    sw: torch.Tensor,
-    used_fp8: bool,
-    need_dx: bool,
-    need_dw: bool,
-    need_db: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    N = w_orig.shape[0]
-    K = w_orig.shape[1]
-    go2 = grad_out.reshape(-1, N)
-    if not used_fp8:
-        dx = (go2 @ w_orig.to(go2.dtype)).reshape(*grad_out.shape[:-1], K) if need_dx else torch.empty((0,), device=go2.device, dtype=go2.dtype)
-        dw = (go2.t() @ x_save.to(go2.dtype)).to(w_orig.dtype) if need_dw else torch.empty((0,), device=go2.device, dtype=w_orig.dtype)
-        db = go2.sum(0) if need_db else torch.empty((0,), device=go2.device, dtype=go2.dtype)
-        return dx, dw, db
-
-    go_fp8, go_t_fp8, sgo = _quant_fp8(go2, write_t=need_dw)
-    if need_dx:
-        # w_t_fp8 is [K, N] row-major, so w_t_fp8.t() is [N, K] col-major!
-        dx = torch._scaled_mm(
-            go_fp8, w_t_fp8.t(),
-            scale_a=sgo, scale_b=sw,
-            out_dtype=go2.dtype,
+    @staticmethod
+    def forward(ctx, x, w, b, sx, sw, sgo):
+        x2 = x.reshape(-1, x.shape[-1])
+        out_dt = torch.bfloat16 if x2.dtype == torch.float32 else x2.dtype
+        x_fp8 = (x2.float() * (1.0 / sx)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        w_fp8 = (w.float() * (1.0 / sw)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        b_bf = b.to(out_dt) if b is not None else None
+        out = torch._scaled_mm(
+            x_fp8, w_fp8.t(),
+            scale_a=sx, scale_b=sw,
+            bias=b_bf,
+            out_dtype=out_dt,
             use_fast_accum=False,
-        ).reshape(*grad_out.shape[:-1], K)
-    else:
-        dx = torch.empty((0,), device=go2.device, dtype=go2.dtype)
-    if need_dw:
-        # x_t_fp8 is [K, M] row-major, so x_t_fp8.t() is [M, K] col-major!
-        dw_dt = w_orig.dtype if w_orig.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
-        dw = torch._scaled_mm(
-            go_t_fp8, x_t_fp8.t(),
-            scale_a=sgo, scale_b=sx,
-            out_dtype=dw_dt,
-            use_fast_accum=False,
-        ).to(w_orig.dtype)
-    else:
-        dw = torch.empty((0,), device=go2.device, dtype=w_orig.dtype)
-    db = go2.sum(0) if need_db else torch.empty((0,), device=go2.device, dtype=go2.dtype)
-    return dx, dw, db
+        )
+        ctx.save_for_backward(x_fp8, sx, w_fp8, sw, sgo)
+        ctx.has_bias = b is not None
+        ctx.w_dtype = w.dtype
+        ctx.b_dtype = b.dtype if b is not None else None
+        ctx.out_dt = out_dt
+        ctx.x_shape = x.shape
+        return out.reshape(*x.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x_fp8, sx, w_fp8, sw, sgo = ctx.saved_tensors
+        go2 = grad_out.reshape(-1, grad_out.shape[-1])
+        go_fp8 = (go2.float() * (1.0 / sgo)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        dx = dw = db = None
+        if ctx.needs_input_grad[0]:
+            w_t = w_fp8.t().contiguous()
+            dx = torch._scaled_mm(
+                go_fp8, w_t.t(),
+                scale_a=sgo, scale_b=sw,
+                out_dtype=ctx.out_dt,
+                use_fast_accum=False,
+            ).reshape(ctx.x_shape)
+        if ctx.needs_input_grad[1]:
+            go_t = go_fp8.t().contiguous()
+            x_t = x_fp8.t().contiguous()
+            dw = torch._scaled_mm(
+                go_t, x_t.t(),
+                scale_a=sgo, scale_b=sx,
+                out_dtype=ctx.out_dt,
+                use_fast_accum=False,
+            ).to(ctx.w_dtype)
+        if ctx.has_bias and ctx.needs_input_grad[2]:
+            db = go2.sum(0).to(ctx.b_dtype)
+        return dx, dw, db, None, None, None
 
 
-@_fp8_linear_bwd_op.register_fake
-def _(grad_out, x_save, w_orig, x_t_fp8, sx, w_t_fp8, sw, used_fp8, need_dx, need_dw, need_db):
-    K = w_orig.shape[1]
-    dx = grad_out.new_empty((*grad_out.shape[:-1], K)) if need_dx else grad_out.new_empty((0,))
-    dw = torch.empty_like(w_orig) if need_dw else w_orig.new_empty((0,))
-    db = grad_out.new_empty((w_orig.shape[0],)) if need_db else grad_out.new_empty((0,))
-    return dx, dw, db
+_FP8_LAYER_SETS = {
+    "proj_ffn2": ("proj", "ffn2"),
+    "all": ("qkv", "proj", "ffn0", "ffn2"),
+}
 
 
-def _fp8_linear_setup_context(ctx, inputs, output):
-    x, w, b, need_bwd = inputs
-    out, x_save, x_t_fp8, sx, w_t_fp8, sw, used_fp8 = output
-    ctx.save_for_backward(x_save, w, x_t_fp8, sx, w_t_fp8, sw)
-    ctx.used_fp8 = bool(used_fp8)
-    ctx.need_dx = x.requires_grad
-    ctx.need_dw = w.requires_grad
-    ctx.need_db = (b is not None) and b.requires_grad
-    ctx.b_dtype = b.dtype if b is not None else None
+class _FP8DelayedState:
+    """Holds per-layer delayed-scaling FP8 scalar tensors and amax ring buffer outside state_dict."""
+
+    def __init__(self, net, margin: float = 0.85, history: int = 16, fp8_layers: str = "proj_ffn2"):
+        if fp8_layers not in _FP8_LAYER_SETS:
+            raise ValueError(f"Unknown fp8_layers={fp8_layers!r}; expected one of {tuple(_FP8_LAYER_SETS)}")
+        dev = next(net.parameters()).device
+        self.margin = float(margin)
+        self.history = int(history)
+        self.layers_name = fp8_layers
+        self.layers = _FP8_LAYER_SETS[fp8_layers]
+        self.eff_max = _FP8_MAX * self.margin
+        self.hist_idx = 0
+        self.initialized_x = False
+        self.initialized_go = False
+        self.scales: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.scale_list: list[torch.Tensor] = []
+        init_amax = []
+        for bi, blk in enumerate(net.blocks):
+            for nm, mod in (("qkv", blk.qkv), ("proj", blk.proj), ("ffn0", blk.ffn[0]), ("ffn2", blk.ffn[2])):
+                if nm not in self.layers:
+                    continue
+                w_amax = float(mod.weight.detach().abs().amax().clamp(min=1e-12).item())
+                x_amax = 16.0
+                go_amax = 0.05
+                sx = torch.tensor(x_amax / self.eff_max, device=dev, dtype=torch.float32)
+                sw = torch.tensor(w_amax / self.eff_max, device=dev, dtype=torch.float32)
+                sgo = torch.tensor(go_amax / self.eff_max, device=dev, dtype=torch.float32)
+                self.scales[(bi, nm)] = (sx, sw, sgo)
+                self.scale_list.extend([sx, sw, sgo])
+                init_amax.extend([x_amax, w_amax, go_amax])
+        self.amax_hist = torch.tensor(init_amax, device=dev, dtype=torch.float32)[:, None].expand(-1, self.history).contiguous()
 
 
-def _fp8_linear_backward(ctx, grad_out, *_):
-    x_save, w, x_t_fp8, sx, w_t_fp8, sw = ctx.saved_tensors
-    if not (ctx.need_dx or ctx.need_dw or ctx.need_db):
-        return None, None, None, None
-    dx, dw, db = _fp8_linear_bwd_op(
-        grad_out, x_save, w, x_t_fp8, sx, w_t_fp8, sw,
-        ctx.used_fp8, ctx.need_dx, ctx.need_dw, ctx.need_db,
-    )
-    return (
-        dx if ctx.need_dx else None,
-        dw if ctx.need_dw else None,
-        db.to(ctx.b_dtype) if ctx.need_db else None,
-        None,
-    )
+def fp8_scale_tensors(net) -> list[torch.Tensor]:
+    """Return ordered list of scalar FP8 delayed-scale tensors for lockstep actor/learner sync."""
+    st = net.__dict__.get("_fp8_state")
+    return list(st.scale_list) if st is not None else []
 
 
-_fp8_linear_fwd_op.register_autograd(_fp8_linear_backward, setup_context=_fp8_linear_setup_context)
+def refresh_fp8_scales(
+    net,
+    planes: torch.Tensor,
+    scalars: torch.Tensor,
+    mask: Optional[torch.Tensor] = None,
+    loss_fn=None,
+    max_rows: int = 256,
+    ref_batch: Optional[int] = None,
+) -> dict:
+    """Calibrate delayed-scaling FP8 amax history in-place on real inputs (no compile guard breaks).
 
+    If ref_batch is provided (> 0), scales loss_fn output by n / ref_batch before backward so
+    captured grad_out amax matches real training microbatch magnitude (e.g. ref_batch=4096 when
+    calibrating on max_rows=256).
+    """
+    st: Optional[_FP8DelayedState] = net.__dict__.get("_fp8_state")
+    if st is None:
+        return {}
+    n = min(int(max_rows), int(planes.shape[0]))
+    if n <= 0:
+        return {}
+    p_cal = planes[:n]
+    s_cal = scalars[:n]
+    m_cal = mask[:n] if mask is not None else None
+    active_map: dict[tuple[int, str], int] = {}
+    for bi in range(len(net.blocks)):
+        for nm in ("qkv", "proj", "ffn0", "ffn2"):
+            if nm in st.layers:
+                active_map[(bi, nm)] = len(active_map)
+    n_lin = len(active_map)
+    cap_x: list[Optional[torch.Tensor]] = [None] * n_lin
+    cap_w: list[Optional[torch.Tensor]] = [None] * n_lin
+    cap_go: list[Optional[torch.Tensor]] = [None] * n_lin
+    need_go = (loss_fn is not None) and (m_cal is not None)
 
-def _lin(mod: nn.Linear, x: torch.Tensor, fp8: bool = False) -> torch.Tensor:
-    if fp8 and x.is_cuda and x.dtype in (torch.bfloat16, torch.float16):
-        need_bwd = torch.is_grad_enabled() and (x.requires_grad or mod.weight.requires_grad or (mod.bias is not None and mod.bias.requires_grad))
-        out, *_ = _fp8_linear_fwd_op(x, mod.weight, mod.bias, need_bwd)
+    def _cap_lin(mod: nn.Linear, inp: torch.Tensor, idx: int) -> torch.Tensor:
+        x2 = inp.reshape(-1, inp.shape[-1])
+        cap_x[idx] = x2.detach().abs().amax().float()
+        cap_w[idx] = mod.weight.detach().abs().amax().float()
+        out = mod(inp)
+        if need_go and out.requires_grad:
+            out.register_hook(lambda g, _i=idx: cap_go.__setitem__(_i, g.detach().abs().amax().float()))
         return out
+
+    def _maybe_cap(mod: nn.Linear, inp: torch.Tensor, bi: int, nm: str) -> torch.Tensor:
+        idx = active_map.get((bi, nm))
+        if idx is None:
+            return mod(inp)
+        return _cap_lin(mod, inp, idx)
+
+    def _cal_trunk(p, s):
+        x = _stem_fast(net, p, s)
+        bucket = net.bucket
+        for bi, blk in enumerate(net.blocks):
+            B, L, D = x.shape
+            xn = blk.ln1(x).reshape(B * L, D)
+            qkv = _maybe_cap(blk.qkv, xn, bi, "qkv").reshape(B, L, 3, blk.h, blk.dh)
+            y = _relbias_attn(qkv, blk.bias[:, bucket], use_triton=False)
+            x = x + _maybe_cap(blk.proj, y.reshape(B * L, D), bi, "proj").reshape(B, L, D)
+            h = blk.ln2(x).reshape(B * L, D)
+            h = _maybe_cap(blk.ffn[0], h, bi, "ffn0")
+            h = blk.ffn[1](h)
+            h = _maybe_cap(blk.ffn[2], h, bi, "ffn2")
+            x = x + h.reshape(B, L, D)
+        return net.norm_f(x)
+
+    old_fn = net.__dict__.get("_fast_trunk_fn")
+    old_grad = torch.is_grad_enabled()
+    try:
+        net.__dict__["_fast_trunk_fn"] = _cal_trunk
+        if need_go:
+            net.zero_grad(set_to_none=True)
+            with torch.enable_grad(), torch.autocast("cuda", torch.bfloat16, enabled=p_cal.is_cuda):
+                lg, v = net.forward_with_value(p_cal, s_cal, m_cal)
+                loss = loss_fn(lg, v)
+                if ref_batch is not None and ref_batch > 0:
+                    loss = loss * (float(n) / float(ref_batch))
+            loss.backward()
+            net.zero_grad(set_to_none=True)
+        else:
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, enabled=p_cal.is_cuda):
+                _cal_trunk(p_cal, s_cal)
+    finally:
+        if old_fn is not None:
+            net.__dict__["_fast_trunk_fn"] = old_fn
+        torch.set_grad_enabled(old_grad)
+
+    slot = st.hist_idx % st.history
+    x_vals, w_vals, go_vals = [], [], []
+    with torch.no_grad():
+        for i in range(n_lin):
+            rx = i * 3
+            rw = i * 3 + 1
+            rgo = i * 3 + 2
+            if cap_x[i] is not None:
+                vx = cap_x[i].clamp(min=1e-12)
+                if not st.initialized_x:
+                    st.amax_hist[rx].fill_(vx)
+                else:
+                    st.amax_hist[rx, slot].copy_(vx)
+                x_vals.append(float(vx.item()))
+            if cap_w[i] is not None:
+                vw = cap_w[i].clamp(min=1e-12)
+                if not st.initialized_x:
+                    st.amax_hist[rw].fill_(vw)
+                else:
+                    st.amax_hist[rw, slot].copy_(vw)
+                w_vals.append(float(vw.item()))
+            if cap_go[i] is not None:
+                vgo = cap_go[i].clamp(min=1e-12)
+                if not st.initialized_go:
+                    st.amax_hist[rgo].fill_(vgo)
+                else:
+                    st.amax_hist[rgo, slot].copy_(vgo)
+                go_vals.append(float(vgo.item()))
+        if x_vals:
+            st.initialized_x = True
+        if go_vals:
+            st.initialized_go = True
+        st.hist_idx += 1
+        new_scales = st.amax_hist.amax(dim=1).clamp(min=1e-12) / st.eff_max
+        for j, sc_t in enumerate(st.scale_list):
+            sc_t.copy_(new_scales[j])
+    return {
+        "x_max": max(x_vals) if x_vals else 0.0,
+        "w_max": max(w_vals) if w_vals else 0.0,
+        "go_max": max(go_vals) if go_vals else 0.0,
+        "layers": st.layers_name,
+    }
+
+
+def _lin(mod: nn.Linear, x: torch.Tensor, fp8_scales: Optional[tuple] = None) -> torch.Tensor:
+    if fp8_scales is not None and x.is_cuda and (x.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled()):
+        K = x.shape[-1]
+        M = x.numel() // K
+        N = mod.weight.shape[0]
+        if (M & 15) == 0 and (K & 15) == 0 and (N & 15) == 0:
+            sx, sw, sgo = fp8_scales
+            return _FP8LinearDelayed.apply(x, mod.weight, mod.bias, sx, sw, sgo)
     return mod(x)
 
 
-def _block_fast(blk, x: torch.Tensor, bias: torch.Tensor, use_triton: bool = True, fp8: bool = False) -> torch.Tensor:
+def _block_fast(
+    blk,
+    x: torch.Tensor,
+    bias: torch.Tensor,
+    use_triton: bool = True,
+    layer_scales: Optional[tuple] = None,
+) -> torch.Tensor:
+    s_qkv, s_proj, s_ffn0, s_ffn2 = layer_scales if layer_scales is not None else (None, None, None, None)
     B, L, D = x.shape
     xn = blk.ln1(x).reshape(B * L, D)
-    qkv = _lin(blk.qkv, xn, fp8=fp8).reshape(B, L, 3, blk.h, blk.dh)
+    qkv = _lin(blk.qkv, xn, s_qkv).reshape(B, L, 3, blk.h, blk.dh)
     y = _relbias_attn(qkv, bias, use_triton=use_triton)
-    x = x + _lin(blk.proj, y.reshape(B * L, D), fp8=fp8).reshape(B, L, D)
+    x = x + _lin(blk.proj, y.reshape(B * L, D), s_proj).reshape(B, L, D)
     h = blk.ln2(x).reshape(B * L, D)
-    h = _lin(blk.ffn[0], h, fp8=fp8)
+    h = _lin(blk.ffn[0], h, s_ffn0)
     h = blk.ffn[1](h)
-    h = _lin(blk.ffn[2], h, fp8=fp8)
+    h = _lin(blk.ffn[2], h, s_ffn2)
     return x + h.reshape(B, L, D)
 
 
 def _blocks_fast(net, x: torch.Tensor, use_triton: bool = True, fp8: bool = False) -> torch.Tensor:
+    st = net.__dict__.get("_fp8_state") if fp8 else None
     bucket = net.bucket
-    for blk in net.blocks:
-        x = _block_fast(blk, x, blk.bias[:, bucket], use_triton=use_triton, fp8=fp8)
+    for bi, blk in enumerate(net.blocks):
+        ls = (
+            (st.scales.get((bi, "qkv")), st.scales.get((bi, "proj")),
+             st.scales.get((bi, "ffn0")), st.scales.get((bi, "ffn2")))
+            if st is not None else None
+        )
+        x = _block_fast(blk, x, blk.bias[:, bucket], use_triton=use_triton, layer_scales=ls)
     return net.norm_f(x)
-
 
 def trunk_fast(
     net, planes: torch.Tensor, scalars: torch.Tensor,
@@ -666,11 +692,20 @@ def enable_fast_convformer(
     triton_attn: bool = True,
     unified_compile: bool = True,
     fp8: bool = False,
+    fp8_layers: str = "proj_ffn2",
+    fp8_margin: float = 0.85,
+    fp8_history: int = 16,
     compile_mode: str | None = None,
     compile_options: dict | None = None,
 ):
     use_fp8 = bool(fp8 and _supports_fp8())
     use_triton = bool(triton_attn and _HAS_TRITON)
+    if use_fp8:
+        net.__dict__["_fp8_state"] = _FP8DelayedState(
+            net, margin=fp8_margin, history=fp8_history, fp8_layers=fp8_layers
+        )
+    else:
+        net.__dict__.pop("_fp8_state", None)
     if compile:
         kwargs = {"dynamic": True}
         if compile_mode is not None:
@@ -678,18 +713,42 @@ def enable_fast_convformer(
         if compile_options is not None:
             kwargs["options"] = compile_options
         if unified_compile:
-            fn = torch.compile(
-                lambda p, s: trunk_fast(net, p, s, use_triton=use_triton, fp8=use_fp8),
-                **kwargs,
-            )
+            # Separate def code objects for FP8 vs BF16 so Dynamo never mixes their frame caches.
+            if use_fp8:
+                def _trunk_fp8(p, s):
+                    return trunk_fast(net, p, s, use_triton=use_triton, fp8=True)
+                fn = torch.compile(_trunk_fp8, **kwargs)
+            else:
+                def _trunk_bf16(p, s):
+                    return trunk_fast(net, p, s, use_triton=use_triton, fp8=False)
+                fn = torch.compile(_trunk_bf16, **kwargs)
         else:
-            cblocks = torch.compile(
-                lambda x: _blocks_fast(net, x, use_triton=use_triton, fp8=use_fp8),
-                **kwargs,
-            )
+            if use_fp8:
+                def _blocks_fp8(x):
+                    return _blocks_fast(net, x, use_triton=use_triton, fp8=True)
+                cblocks = torch.compile(_blocks_fp8, **kwargs)
+            else:
+                def _blocks_bf16(x):
+                    return _blocks_fast(net, x, use_triton=use_triton, fp8=False)
+                cblocks = torch.compile(_blocks_bf16, **kwargs)
             fn = (lambda p, s: cblocks(_stem_fast(net, p, s)))
     else:
         fn = (lambda p, s: trunk_fast(net, p, s, use_triton=use_triton, fp8=use_fp8))
+
+    if use_fp8:
+        # Pad outside torch.compile so Inductor always sees B % 16 == 0 with one clean graph (no CantSplit).
+        _inner_fn = fn
+
+        def _fp8_padded_fn(p, s):
+            orig_b = p.shape[0]
+            pad = (-orig_b) % 16
+            if pad:
+                p = torch.cat([p, p[:1].detach().expand(pad, -1, -1)], dim=0)
+                s = torch.cat([s, s[:1].detach().expand(pad, -1)], dim=0)
+                return _inner_fn(p, s)[:orig_b]
+            return _inner_fn(p, s)
+
+        fn = _fp8_padded_fn
 
     net.__dict__["_fast_trunk_fn"] = fn
     net.__dict__["_accepts_uint8_planes"] = True
@@ -698,6 +757,7 @@ def enable_fast_convformer(
         "triton_attn": use_triton,
         "unified_compile": unified_compile if compile else False,
         "fp8": use_fp8,
+        "fp8_layers": fp8_layers if use_fp8 else None,
     }
     net.trunk = types.MethodType(lambda self, p, s: self.__dict__["_fast_trunk_fn"](p, s), net)
     return net

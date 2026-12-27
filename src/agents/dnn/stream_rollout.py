@@ -32,7 +32,7 @@ from src.agents.dnn.rust_rollout import _m46_round, _rewrite_m46, _M46_SLOT_BITS
 from src.agents.dnn.style_stats import add_game, new_agg
 
 
-def warmup_actor(actor, stream, bf16: bool, n_planes: int, n_scalars: int, dev, sizes=(1, 2, 3, 64, 1024)):
+def warmup_actor(actor, stream, bf16: bool, n_planes: int, n_scalars: int, dev, sizes=(1, 2, 3, 16, 64, 1024)):
     """Build every compiled graph a background actor can need, in the MAIN thread: torch.compile is not
     thread-safe and dynamic=True still specialises batch sizes 0/1, so a 1-row round at a block tail would
     compile inside the actor thread while the learner may be compiling too (an intermittent hang, 2026-11-03)."""
@@ -106,7 +106,8 @@ class StreamActor(threading.Thread):
         self.stream = torch.cuda.Stream(device=self.dev, priority=-1)
         self.out_q: "queue.Queue" = queue.Queue(maxsize=queue_size)
         self.stop_ev = threading.Event()
-        self.params = [p for p in actor.parameters()] + [b for b in actor.buffers()]
+        from src.agents.dnn.fast_convformer import fp8_scale_tensors
+        self.params = [p for p in actor.parameters()] + [b for b in actor.buffers()] + fp8_scale_tensors(actor)
         self.ver = -1
 
     # --- seeds: identical to the synchronous trainer's per-iteration formula ---
