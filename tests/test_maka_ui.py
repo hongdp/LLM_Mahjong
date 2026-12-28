@@ -331,3 +331,59 @@ def test_serve_mjai_bot_write_game_stamps_model_provenance(tmp_path: Path):
     assert obj["ckpt"] == dummy.ckpt
     assert obj["temperature"] == 0.0
     assert "_logged" not in obj["kyokus"][0]["decisions"][0]
+
+
+def test_wait_for_lobby_after_session_confirm_bg_and_shop_abort(monkeypatch):
+    import types
+
+    PIL = pytest.importorskip("PIL")
+    from PIL import Image
+
+    def _to_png(im):
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Fake game.img_proc so ImgTemp.MAIN_MENU imports cleanly outside MC venv
+    fake_img_proc = types.ModuleType("game.img_proc")
+    fake_img_proc.ImgTemp = types.SimpleNamespace(MAIN_MENU="MAIN_MENU")
+    monkeypatch.setitem(sys.modules, "game.img_proc", fake_img_proc)
+    monkeypatch.setattr(xvfb_runner.time, "sleep", lambda _s: None)
+
+    clicks = []
+    monkeypatch.setattr(
+        xvfb_runner,
+        "_ui_click",
+        lambda _bm, x, y, **_kw: clicks.append((x, y)) or {"ok": True},
+    )
+
+    # Frame 1: gameover confirm button
+    go = Image.new("RGB", (1280, 720), (20, 20, 20))
+    for rx in (1100, 1145, 1190, 1235):
+        for ry in (640, 680):
+            go.putpixel((rx, ry), (245, 210, 100))
+    # Frame 2: post-match overlay (neither confirm nor lobby nor shop)
+    overlay = Image.new("RGB", (1280, 720), (30, 30, 40))
+    # Frame 3: lobby bottom bar
+    lobby = Image.new("RGB", (1280, 720), (20, 20, 20))
+    lobby.putpixel((1240, 55), (210, 180, 140))
+    lobby.putpixel((1150, 650), (210, 60, 80))
+    lobby.putpixel((1180, 650), (230, 220, 200))
+
+    frames = iter([_to_png(go), _to_png(overlay), _to_png(lobby)])
+    bm = MagicMock()
+    bm.browser.screen_shot.side_effect = lambda: next(frames)
+    bm.automation.g_v.comp_temp.return_value = (False, 99.0)
+
+    assert xvfb_runner._wait_for_lobby_after_session(bm, timeout_s=30.0) is True
+    assert clicks == [(1170, 660), (200, 360)]
+
+    # Shop screen must abort immediately without clicking
+    clicks.clear()
+    shop = Image.new("RGB", (1280, 720), (30, 30, 30))
+    for x in range(40, 260):
+        for y in range(25, 70):
+            shop.putpixel((x, y), (210, 175, 100))
+    bm.browser.screen_shot.side_effect = lambda: _to_png(shop)
+    assert xvfb_runner._wait_for_lobby_after_session(bm, timeout_s=30.0) is False
+    assert clicks == []

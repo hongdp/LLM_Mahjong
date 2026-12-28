@@ -808,12 +808,18 @@ def run_smoke_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     return 0
 
 
-def _wait_for_lobby_after_session(bm, timeout_s: float = 35.0) -> bool:
-    """Wait for lobby after a drained match, clicking Confirm only on verified scoreboard."""
+def _wait_for_lobby_after_session(bm, timeout_s: float = 90.0) -> bool:
+    """Wait for lobby after a drained match, clicking Confirm only on verified scoreboard.
+
+    After the first verified Confirm click, harmless background clicks at (200, 360)
+    advance the post-match PT/rank/reward overlays cleanly to Lobby. Always aborts
+    immediately if the Shop screen is detected.
+    """
     from game.img_proc import ImgTemp
 
     deadline = time.time() + timeout_s
     ok_clicked = 0
+    bg_clicked = 0
     while time.time() < deadline:
         png = None
         try:
@@ -832,10 +838,22 @@ def _wait_for_lobby_after_session(bm, timeout_s: float = 35.0) -> bool:
                 return True
         except Exception:
             pass
-        if is_gameover_ok_button(im) and ok_clicked < 2:
-            log("Post-session MAKA: verified scoreboard Confirm button; clicking (1170, 660)...")
+        if is_gameover_ok_button(im) and ok_clicked < 4:
+            log(
+                f"Post-session MAKA: verified scoreboard Confirm button ({ok_clicked + 1}/4); "
+                "clicking (1170, 660)..."
+            )
             _ui_click(bm, 1170, 660)
             ok_clicked += 1
+            time.sleep(3.0)
+            continue
+        if ok_clicked >= 1 and bg_clicked < 6:
+            log(
+                f"Post-session MAKA: advancing post-match overlay ({bg_clicked + 1}/6); "
+                "clicking harmless spot (200, 360)..."
+            )
+            _ui_click(bm, 200, 360)
+            bg_clicked += 1
             time.sleep(3.0)
             continue
         time.sleep(2.0)
@@ -1132,8 +1150,8 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         session_games = max(transition_games, json_delta)
         if args.auto_maka:
             try:
-                log("Post-session MAKA: waiting up to 35s for lobby...")
-                if _wait_for_lobby_after_session(bm, timeout_s=35.0):
+                log("Post-session MAKA: waiting up to 90s for lobby...")
+                if _wait_for_lobby_after_session(bm, timeout_s=90.0):
                     maka_cfg = MakaConfig(
                         daily_limit=args.maka_daily_limit,
                         max_per_session=args.maka_max_per_session,
@@ -1150,7 +1168,7 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                     )
                     log(f"Post-session MAKA summary: {json.dumps(maka_res, ensure_ascii=False)}")
                 else:
-                    log("Post-session MAKA skipped: lobby not reached within 35s.")
+                    log("Post-session MAKA skipped: lobby not reached within 90s.")
             except Exception as e:
                 log(f"Post-session MAKA warning (ignored so cooldown persists): {type(e).__name__}: {e}")
         svc.stop_bot_manager()
