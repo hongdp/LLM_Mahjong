@@ -71,8 +71,14 @@ class State:
             return
         os.makedirs(self.games_dir, exist_ok=True)
         path = os.path.join(self.games_dir, f"game_{time.strftime('%Y%m%d_%H%M%S')}_seat{rec['seat']}.json")
-        clean = {**rec, "kyokus": [{**ky, "decisions": [{k: v for k, v in d.items() if k != "_logged"}
-                                                          for d in ky["decisions"]]} for ky in rec["kyokus"]]}
+        clean = {
+            **rec,
+            "model_name": self.name,
+            "ckpt": self.ckpt,
+            "temperature": self.temperature,
+            "kyokus": [{**ky, "decisions": [{k: v for k, v in d.items() if k != "_logged"}
+                                            for d in ky["decisions"]]} for ky in rec["kyokus"]],
+        }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(clean, f, ensure_ascii=False, default=str)
         self.record("game_file", path)

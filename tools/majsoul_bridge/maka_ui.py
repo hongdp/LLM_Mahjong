@@ -567,12 +567,28 @@ def run_maka_probe(
     return {"ok": True, "reason": "ok", "shots_dir": shots_dir, "shots": saved}
 
 
+def _read_game_model_name(games_dir: str, game_file: str, fallback: str = "") -> str:
+    """Read `model_name` stamped by serve_mjai_bot.py in game JSON, else fallback."""
+    try:
+        path = os.path.join(games_dir, game_file)
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            name = data.get("model_name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+    except Exception:
+        pass
+    return fallback
+
+
 def run_maka_ui_pass(
     bm,
     exp_dir: str,
     cfg: MakaConfig,
     coords: MakaCoords,
     log_fn: Callable[[str], None] = print,
+    model_name: str = "",
 ) -> dict:
     """Trigger MAKA reports via strict UI clicks using calibrated coordinates."""
     if bm.is_in_game():
@@ -671,6 +687,7 @@ def run_maka_ui_pass(
                     "game_file": game_file,
                     "row_idx": row_idx,
                     "status": "already_ready",
+                    "model_name": _read_game_model_name(games_dir, game_file, model_name),
                     "screenshot": modal_path,
                     "list_screenshot": list_path,
                     "grade_crop": grade_crop_path,
@@ -707,6 +724,7 @@ def run_maka_ui_pass(
                     "game_file": game_file,
                     "row_idx": row_idx,
                     "status": "quota_exhausted",
+                    "model_name": _read_game_model_name(games_dir, game_file, model_name),
                     "screenshot": modal_path,
                 }
                 state.record_attempt(exp_dir, entry)
@@ -754,6 +772,7 @@ def run_maka_ui_pass(
                 "game_file": game_file,
                 "row_idx": row_idx,
                 "status": status,
+                "model_name": _read_game_model_name(games_dir, game_file, model_name),
                 "screenshot": report_path or modal_path,
                 "list_screenshot": list_path,
                 "grade_crop": grade_crop_path,

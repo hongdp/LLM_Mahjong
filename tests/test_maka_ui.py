@@ -258,3 +258,76 @@ def test_xvfb_runner_parse_args_maka(monkeypatch):
     assert a2.mode == "run"
     assert a2.auto_maka is True
     assert a2.maka_daily_limit == 5
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["xvfb_runner.py", "--mode", "run", "--ckpt-queue", "a.pt,b.pt,c.pt"],
+    )
+    a3 = xvfb_runner.parse_args()
+    assert a3.ckpt_queue == "a.pt,b.pt,c.pt"
+
+
+def test_read_game_model_name(tmp_path: Path):
+    games_dir = tmp_path / "games"
+    games_dir.mkdir()
+    (games_dir / "g1.json").write_text(json.dumps({"model_name": "bc49.pt"}), encoding="utf-8")
+    (games_dir / "g2.json").write_text(json.dumps({"seat": 0}), encoding="utf-8")
+    assert maka_ui._read_game_model_name(str(games_dir), "g1.json", "fallback") == "bc49.pt"
+    assert maka_ui._read_game_model_name(str(games_dir), "g2.json", "fallback") == "fallback"
+    assert maka_ui._read_game_model_name(str(games_dir), "missing.json", "fallback") == "fallback"
+
+
+def test_model_queue_state_and_validation(tmp_path: Path):
+    q1 = tmp_path / "m1.pt"
+    q2 = tmp_path / "m2.pt"
+    q1.write_bytes(b"")
+    q2.write_bytes(b"")
+    parsed = xvfb_runner.parse_ckpt_queue(f"{q1}, {q2}")
+    assert parsed == [str(q1), str(q2)]
+    with pytest.raises(FileNotFoundError):
+        xvfb_runner.parse_ckpt_queue(str(tmp_path / "nope.pt"))
+
+    st_path = str(tmp_path / "model_queue_state.json")
+    mq = xvfb_runner.ModelQueueState.load(st_path, parsed)
+    assert mq.current_ckpt() == str(q1)
+    assert mq.advance(0, st_path) == str(q1)  # 0-game abort doesn't rotate
+    assert mq.advance(4, st_path) == str(q2)
+    reloaded = xvfb_runner.ModelQueueState.load(st_path, parsed)
+    assert reloaded.current_ckpt() == str(q2)
+    assert reloaded.advance(4, st_path) == str(q1)  # cycles cleanly
+    assert len(reloaded.completed_sessions) == 2
+
+    # Changing queue resets index to 0
+    q3 = tmp_path / "m3.pt"
+    q3.write_bytes(b"")
+    changed = xvfb_runner.ModelQueueState.load(st_path, [str(q3), str(q1)])
+    assert changed.index == 0
+    assert changed.current_ckpt() == str(q3)
+
+
+def test_serve_mjai_bot_write_game_stamps_model_provenance(tmp_path: Path):
+    scripts_dir = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "scripts")
+    )
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    pytest.importorskip("torch")
+    import serve_mjai_bot
+
+    dummy = object.__new__(serve_mjai_bot.State)
+    dummy.games_dir = str(tmp_path / "games")
+    dummy.name = "exp124s2_S2/games_384000000.pt"
+    dummy.ckpt = "/data/LLM_Mahjong/experiments/exp124s2_S2/games_384000000.pt"
+    dummy.temperature = 0.0
+    dummy.log = None
+    dummy.record = MagicMock()
+
+    dummy._write_game({"seat": 2, "kyokus": [{"decisions": [{"a": 1, "_logged": True}]}], "end_game": {}})
+    saved = list((tmp_path / "games").glob("game_*_seat2.json"))
+    assert len(saved) == 1
+    obj = json.loads(saved[0].read_text(encoding="utf-8"))
+    assert obj["model_name"] == "exp124s2_S2/games_384000000.pt"
+    assert obj["ckpt"] == dummy.ckpt
+    assert obj["temperature"] == 0.0
+    assert "_logged" not in obj["kyokus"][0]["decisions"][0]

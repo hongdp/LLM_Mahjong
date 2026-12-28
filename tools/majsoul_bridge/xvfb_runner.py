@@ -75,6 +75,86 @@ from schedule_policy import (  # noqa: E402
 )
 
 
+def _ckpt_model_name(ckpt: str) -> str:
+    return "/".join(os.path.normpath(ckpt).split(os.sep)[-2:])
+
+
+def parse_ckpt_queue(spec: str) -> list[str]:
+    """Parse comma-separated checkpoint paths and fail fast if any path is missing."""
+    raw = (spec or "").strip()
+    if not raw:
+        return []
+    paths = [p.strip() for p in raw.split(",") if p.strip()]
+    for p in paths:
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"--ckpt-queue checkpoint not found: {p}")
+    return paths
+
+
+class ModelQueueState:
+    """Persisted cross-restart session rotation queue for strong-model evaluation."""
+
+    def __init__(
+        self,
+        queue: list[str],
+        index: int = 0,
+        completed_sessions: list[dict] | None = None,
+    ) -> None:
+        if not queue:
+            raise ValueError("ModelQueueState requires a non-empty queue")
+        self.queue = [os.path.normpath(p) for p in queue]
+        self.index = max(0, int(index))
+        self.completed_sessions = list(completed_sessions or [])
+
+    @classmethod
+    def load(cls, path: str, queue: list[str]) -> "ModelQueueState":
+        norm_q = [os.path.normpath(p) for p in queue]
+        if path and os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            saved_q = [os.path.normpath(p) for p in raw.get("queue", [])]
+            if saved_q == norm_q:
+                return cls(
+                    queue=norm_q,
+                    index=int(raw.get("index", 0)),
+                    completed_sessions=list(raw.get("completed_sessions", [])),
+                )
+        return cls(queue=norm_q, index=0, completed_sessions=[])
+
+    def save_atomic(self, path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        payload = {
+            "queue": self.queue,
+            "index": self.index,
+            "completed_sessions": self.completed_sessions[-100:],
+        }
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+    def current_ckpt(self) -> str:
+        return self.queue[self.index % len(self.queue)]
+
+    def advance(self, session_games: int, state_path: str) -> str:
+        if int(session_games) >= 1:
+            done_ckpt = self.current_ckpt()
+            self.completed_sessions.append(
+                {
+                    "ts": datetime.now().isoformat(timespec="seconds"),
+                    "ckpt": done_ckpt,
+                    "model_name": _ckpt_model_name(done_ckpt),
+                    "games": int(session_games),
+                }
+            )
+            self.index += 1
+            self.save_atomic(state_path)
+        return self.current_ckpt()
+
+
 def log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
 
@@ -199,6 +279,20 @@ class ManagedServices:
         health = wait_http_ok(f"http://{host}:{port}/health", timeout_s=60.0)
         log(f"serve_mjai_bot.py OK on {host}:{port} (pid={self.bot_srv.pid}): {health}")
         return health
+
+    def restart_bot_server(
+        self,
+        bot_python: str,
+        ckpt: str,
+        host: str,
+        port: int,
+        temperature: float,
+        exp_dir: str,
+    ) -> dict:
+        stop_proc(self.bot_srv, "serve_mjai_bot.py")
+        self.bot_srv = None
+        time.sleep(0.5)
+        return self.start_bot_server(bot_python, ckpt, host, port, temperature, exp_dir)
 
     def stop_bot_manager(self) -> None:
         if self.bm is not None:
@@ -758,8 +852,20 @@ def run_maka_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     svc.start_xvfb(args.display)
     if args.attach_vnc:
         svc.start_vnc(args.display, args.vnc_port)
+
+    mq_path = os.path.join(args.exp_dir, "model_queue_state.json")
+    queue_paths = parse_ckpt_queue(args.ckpt_queue)
+    mq = ModelQueueState.load(mq_path, queue_paths) if queue_paths else None
+    active_ckpt = mq.current_ckpt() if mq is not None else args.ckpt
+    if mq is not None:
+        mq.save_atomic(mq_path)
+        log(
+            f"Model queue enabled ({len(mq.queue)} models, slot={mq.index % len(mq.queue) + 1}/{len(mq.queue)}): "
+            f"{_ckpt_model_name(active_ckpt)}"
+        )
+
     svc.start_bot_server(
-        args.bot_python, args.ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+        args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
     )
     from bot_manager import BotManager
     from game.img_proc import ImgTemp
@@ -867,8 +973,20 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     svc.start_xvfb(args.display)
     if args.attach_vnc:
         svc.start_vnc(args.display, args.vnc_port)
+
+    mq_path = os.path.join(args.exp_dir, "model_queue_state.json")
+    queue_paths = parse_ckpt_queue(args.ckpt_queue)
+    mq = ModelQueueState.load(mq_path, queue_paths) if queue_paths else None
+    active_ckpt = mq.current_ckpt() if mq is not None else args.ckpt
+    if mq is not None:
+        mq.save_atomic(mq_path)
+        log(
+            f"Model queue enabled ({len(mq.queue)} models, slot={mq.index % len(mq.queue) + 1}/{len(mq.queue)}): "
+            f"{_ckpt_model_name(active_ckpt)}"
+        )
+
     svc.start_bot_server(
-        args.bot_python, args.ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+        args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
     )
     from bot_manager import BotManager
 
@@ -1022,7 +1140,14 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                         wait_report_sec=args.maka_wait_sec,
                     )
                     maka_coords = MakaCoords.load(_maka_coords_path(args))
-                    maka_res = run_maka_ui_pass(bm, args.exp_dir, maka_cfg, maka_coords, log_fn=log)
+                    maka_res = run_maka_ui_pass(
+                        bm,
+                        args.exp_dir,
+                        maka_cfg,
+                        maka_coords,
+                        log_fn=log,
+                        model_name=_ckpt_model_name(active_ckpt),
+                    )
                     log(f"Post-session MAKA summary: {json.dumps(maka_res, ensure_ascii=False)}")
                 else:
                     log("Post-session MAKA skipped: lobby not reached within 35s.")
@@ -1041,9 +1166,21 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         )
         log(
             f"Session ENDED ({stop_reason}): {session_sec/60:.1f} min, {session_games} games | "
+            f"model={_ckpt_model_name(active_ckpt)} | "
             f"cooldown={cd_sec/60:.1f} min | today={state.daily_games}/{cfg.max_daily_games} games, "
             f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min"
         )
+        if mq is not None and session_games >= 1:
+            next_ckpt = mq.advance(session_games, mq_path)
+            if next_ckpt != active_ckpt:
+                log(
+                    f"Rotating bot server model: {_ckpt_model_name(active_ckpt)} -> "
+                    f"{_ckpt_model_name(next_ckpt)} (next slot={mq.index % len(mq.queue) + 1}/{len(mq.queue)})"
+                )
+                active_ckpt = next_ckpt
+                svc.restart_bot_server(
+                    args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+                )
 
 
 def parse_args() -> argparse.Namespace:
@@ -1053,6 +1190,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--mc-dir", default=DEFAULT_MC_DIR)
     p.add_argument("--bot-python", default=DEFAULT_BOT_PYTHON)
     p.add_argument("--ckpt", default=DEFAULT_CKPT)
+    p.add_argument("--ckpt-queue", default="", help="Comma-separated .pt checkpoints rotated one per play session")
     p.add_argument("--chrome-exec", default=DEFAULT_CHROME)
     p.add_argument("--exp-dir", default=DEFAULT_EXP_DIR)
     p.add_argument("--ms-url", default="https://game.maj-soul.com/1/")
