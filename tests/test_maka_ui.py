@@ -387,3 +387,12 @@ def test_wait_for_lobby_after_session_confirm_bg_and_shop_abort(monkeypatch):
     bm.browser.screen_shot.side_effect = lambda: _to_png(shop)
     assert xvfb_runner._wait_for_lobby_after_session(bm, timeout_s=30.0) is False
     assert clicks == []
+
+
+def test_xvfb_runner_reexec_flag_and_script_path(monkeypatch):
+    assert os.path.isfile(xvfb_runner.SCRIPT_PATH)
+    assert os.path.basename(xvfb_runner.SCRIPT_PATH) == "xvfb_runner.py"
+    monkeypatch.setattr(sys, "argv", ["xvfb_runner.py", "--mode", "run"])
+    assert xvfb_runner.parse_args().no_reexec is False
+    monkeypatch.setattr(sys, "argv", ["xvfb_runner.py", "--mode", "run", "--no-reexec"])
+    assert xvfb_runner.parse_args().no_reexec is True

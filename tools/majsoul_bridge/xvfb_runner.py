@@ -37,7 +37,8 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT_PATH = os.path.abspath(__file__)
+HERE = os.path.dirname(SCRIPT_PATH)
 WORKTREE_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 DEFAULT_MC_DIR = "/data/MahjongCopilot"
 DEFAULT_BOT_PYTHON = "/home/hongdp/miniconda3/envs/rlhf_mahjong/bin/python"
@@ -1196,9 +1197,16 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                     f"{_ckpt_model_name(next_ckpt)} (next slot={mq.index % len(mq.queue) + 1}/{len(mq.queue)})"
                 )
                 active_ckpt = next_ckpt
-                svc.restart_bot_server(
-                    args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
-                )
+                if args.no_reexec:
+                    svc.restart_bot_server(
+                        args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+                    )
+        if not args.no_reexec:
+            log("Re-execing fresh process between sessions for clean mitmproxy/Playwright state...")
+            svc.cleanup()
+            time.sleep(1.5)
+            os.chdir(WORKTREE_ROOT)
+            os.execv(sys.executable, [sys.executable, SCRIPT_PATH, *sys.argv[1:]])
 
 
 def parse_args() -> argparse.Namespace:
@@ -1242,6 +1250,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--maka-coords", default="")
     p.add_argument("--maka-probe", action="store_true", help="Open 牌譜屋 and save gridded calibration screenshots")
     p.add_argument("--maka-probe-clicks", default="", help="Semicolon-separated 'x,y,wait' extra clicks in 1280x720 ref space")
+    p.add_argument("--no-reexec", action="store_true", help="Disable inter-session os.execv process isolation")
     return p.parse_args()
 
 
