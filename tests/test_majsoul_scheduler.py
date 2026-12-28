@@ -252,3 +252,47 @@ def test_daily_start_jitter_persists_and_resets(tmp_path):
     # Next date resets offset to None until re-drawn
     st_next = DailyState.load(path, _dt(9, 0, day=28))
     assert st_next.daily_start_offset_min is None
+
+
+def test_serve_bot_override_tracking():
+    import pytest
+
+    pytest.importorskip("torch")
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from scripts.serve_mjai_bot import State
+
+    class _DummyBot:
+        def __init__(self):
+            self.game_record = {"kyokus": [{"decisions": []}]}
+
+    st = object.__new__(State)
+    st.bot = _DummyBot()
+    st.log = None
+    st.game_overrides = 0
+    st.consecutive_overrides = 0
+    st.total_overrides = 0
+
+    decs = st.bot.game_record["kyokus"][0]["decisions"]
+    decs.extend([
+        {"phase": "turn", "executed": "6p", "override": True},
+        {"phase": "claim", "executed": "skip", "override": False},
+        {"phase": "turn", "executed": "S", "override": True},
+        {"phase": "turn", "executed": "3s", "override": True},
+    ])
+    st.flush_decisions()
+    assert st.game_overrides == 3
+    assert st.consecutive_overrides == 3
+    assert st.total_overrides == 3
+
+    # Non-overridden turn resets consecutive counter but preserves totals.
+    decs.append({"phase": "turn", "executed": "1m", "override": False})
+    st.flush_decisions()
+    assert st.game_overrides == 3
+    assert st.consecutive_overrides == 0
+    assert st.total_overrides == 3
+
+    # Already-logged decisions are not double-counted.
+    st.flush_decisions()
+    assert st.game_overrides == 3
+    assert st.total_overrides == 3

@@ -63,6 +63,9 @@ class State:
         self.log = open(log_path, "a") if log_path else None
         self.started = time.time()
         self.history = []          # decisions of the current kyoku (panel)
+        self.game_overrides = 0
+        self.consecutive_overrides = 0
+        self.total_overrides = 0
         self.games_dir = None
         self.bot.on_game_end = self._write_game
 
@@ -90,6 +93,14 @@ class State:
             for d in ky["decisions"]:
                 if d["executed"] is not None and not d.get("_logged"):
                     d["_logged"] = True
+                    if d.get("override") is True:
+                        self.game_overrides += 1
+                        self.total_overrides += 1
+                        self.consecutive_overrides += 1
+                    elif d.get("phase") == "turn":
+                        # Do not reset on claim skip: Majsoul AFK auto-skip
+                        # matches bot skip with override=False.
+                        self.consecutive_overrides = 0
                     self.record("decision", {k: v for k, v in d.items() if k != "_logged"})
 
     def snapshot(self):
@@ -192,6 +203,9 @@ def make_handler(state: State):
                 self._send(200, {"ok": True, "ckpt": state.ckpt, "model_name": state.name,
                                  "mode": "greedy" if state.temperature <= 0 else f"sample T={state.temperature:g}",
                                  "decisions": state.bot.n_decisions,
+                                 "game_overrides": state.game_overrides,
+                                 "consecutive_overrides": state.consecutive_overrides,
+                                 "total_overrides": state.total_overrides,
                                  "uptime_s": round(time.time() - state.started)})
             elif self.path == "/last":
                 self._send(200, state.bot.last_decision or {})
@@ -215,12 +229,17 @@ def make_handler(state: State):
                     if self.path == "/start":
                         seat = int(body["seat"])
                         state.flush_decisions()
+                        state.game_overrides = 0
+                        state.consecutive_overrides = 0
                         state.bot.start_game(seat)
                         state.record("start", body)
                         self._send(200, {"ok": True, "seat": seat})
                     elif self.path == "/react":
                         msg = body["msg"]
                         state.record("in", msg)
+                        if msg.get("type") == "start_game":
+                            state.game_overrides = 0
+                            state.consecutive_overrides = 0
                         if msg.get("type") == "start_kyoku":
                             state.history.clear()
                         r = state.bot.react(msg)
@@ -231,6 +250,9 @@ def make_handler(state: State):
                     elif self.path == "/react_batch":
                         msgs = body["msgs"]
                         state.record("in_batch", msgs)
+                        if any(m.get("type") == "start_game" for m in msgs):
+                            state.game_overrides = 0
+                            state.consecutive_overrides = 0
                         if any(m.get("type") == "start_kyoku" for m in msgs):
                             state.history.clear()
                         r = state.bot.react_batch(msgs)

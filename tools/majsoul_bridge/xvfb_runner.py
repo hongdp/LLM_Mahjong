@@ -344,6 +344,8 @@ def build_mc_settings(args: argparse.Namespace, enable_automation: bool, auto_jo
     st.auto_join_mode = args.game_mode
     st.auto_idle_move = True
     st.auto_random_move = True
+    st.delay_random_lower = 0.6
+    st.delay_random_upper = 1.4
     st.save_json()
     return st
 
@@ -1040,6 +1042,8 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         game_exc_count = 0
         last_seen_exc = None
         cred_fallback_tried = False
+        last_health_poll_ts = 0.0
+        override_alerted_game = -1
 
         st = build_mc_settings(args, enable_automation=True, auto_join=True, ms_url=args.ms_url)
         bm = BotManager(st)
@@ -1121,6 +1125,35 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
 
             json_delta = max(0, count_game_jsons(args.exp_dir) - start_json_count)
             session_games = max(transition_games, json_delta)
+
+            if in_game and (now_ts - last_health_poll_ts) >= 10.0:
+                last_health_poll_ts = now_ts
+                try:
+                    with urllib.request.urlopen(
+                        f"http://{args.bot_host}:{args.bot_port}/health", timeout=2.0
+                    ) as resp:
+                        health = json.loads(resp.read().decode("utf-8"))
+                    consec = int(health.get("consecutive_overrides", 0) or 0)
+                    g_ovr = int(health.get("game_overrides", 0) or 0)
+                    if consec >= 3 and override_alerted_game != session_games:
+                        override_alerted_game = session_games
+                        log(
+                            f"[ALERT] consecutive_overrides={consec} game_overrides={g_ovr} "
+                            "in_game — possible Majsoul AFK/auto-tsumogiri"
+                        )
+                        try:
+                            png = bm.browser.screen_shot()
+                            if png:
+                                shot_path = os.path.join(
+                                    args.exp_dir,
+                                    f"override_alert_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png",
+                                )
+                                Path(shot_path).write_bytes(png)
+                                log(f"Saved override alert screenshot -> {shot_path}")
+                        except Exception as se:
+                            log(f"Override alert screenshot failed: {se}")
+                except Exception:
+                    pass
 
             if not draining:
                 should_stop, why = should_stop_queuing(
