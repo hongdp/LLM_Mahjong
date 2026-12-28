@@ -89,6 +89,108 @@ index 6a6f71b..184ee33 100644
          args = sub_run_args()
          result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
          # Check if the command output indicates the certificate was found
+diff --git a/game/automation.py b/game/automation.py
+index 1646498..5179c01 100644
+--- a/game/automation.py
++++ b/game/automation.py
+@@ -793,20 +793,89 @@ class Automation:
+         self._task.start_action_steps(self._end_game_iter(), None)
+         return True
+         
++    def _safe_load_vp_rgb(self, png_bytes: bytes | None):
++        if not png_bytes:
++            return None
++        try:
++            import io
++            from PIL import Image
++            return Image.open(io.BytesIO(png_bytes)).convert("RGB")
++        except Exception:
++            return None
++
++    def _px(self, im, ref_x: int, ref_y: int) -> tuple[int, int, int]:
++        iw, ih = im.size
++        x = min(iw - 1, max(0, int(round(iw * ref_x / 1280))))
++        y = min(ih - 1, max(0, int(round(ih * ref_y / 720))))
++        return im.getpixel((x, y))
++
++    def _is_shop_screen(self, im) -> bool:
++        if im is None:
++            return False
++        s_tr = self._px(im, 1240, 55)
++        s_m1 = self._px(im, 400, 48)
++        s_m2 = self._px(im, 600, 60)
++        return max(s_tr) < 60 and max(s_m1) < 65 and max(s_m2) < 65
++
++    def _is_lobby_bottom_bar(self, im) -> bool:
++        if im is None:
++            return False
++        gear = self._px(im, 1240, 55)
++        shop_roof = self._px(im, 1150, 650)
++        neko = self._px(im, 1180, 650)
++        return (
++            gear[0] > 180 and gear[1] > 150 and gear[2] > 110
++            and shop_roof[0] > 170 and shop_roof[1] < 100
++            and neko[0] > 190 and neko[1] > 180 and neko[2] > 160
++        )
++
++    def _is_gameover_ok_button(self, im) -> bool:
++        if im is None or self._is_shop_screen(im) or self._is_lobby_bottom_bar(im):
++            return False
++        hits = 0
++        for ref_x in (1108, 1128, 1148, 1168, 1188):
++            r, g, b = self._px(im, ref_x, 650)
++            if r > 205 and g > 165 and b < 145 and (r - b) > 55:
++                hits += 1
++        return hits >= 4
++
+     def _end_game_iter(self) -> Iterator[ActionStep]:
+-        # generate action steps for exiting a match until main menu tested
+-        while True:
++        # Wait for post-game tally animation before any click, and guard against Shop misclicks
++        yield ActionStepDelay(random.uniform(4.0, 5.5))
++        lobby_bar_hits = 0
++        for _ in range(25):
+             res, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
+             if res:     # stop on main menu
+                 LOGGER.debug("Visual sees main menu with diff %.1f", diff)
+                 self.ui_state = UiState.MAIN_MENU
+-                break
+-            
+-            yield ActionStepDelay(random.uniform(2,3))
+-            
+-            x,y = Positions.GAMEOVER[0]
+-            for step in self.steps_randomized_move_click(x,y):
++                return
++
++            png = self.executor.screen_shot()
++            im = self._safe_load_vp_rgb(png)
++            if self._is_shop_screen(im):
++                LOGGER.warning("Detected Shop screen during end_game; stopping clicks immediately to avoid mispurchase.")
++                return
++            if self._is_lobby_bottom_bar(im):
++                lobby_bar_hits += 1
++                LOGGER.warning(
++                    "Lobby/room bottom bar visible during end_game (not MAIN_MENU yet, diff=%.1f, hit %d/3); skipping GAMEOVER[0].",
++                    diff,
++                    lobby_bar_hits,
++                )
++                if lobby_bar_hits >= 3:
++                    return
++                yield ActionStepDelay(2.0)
++                continue
++
++            if self._is_gameover_ok_button(im):
++                x, y = Positions.GAMEOVER[0]
++            else:
++                x, y = (2.5, 4.5)  # harmless empty background spot to advance animations
++            for step in self.steps_randomized_move_click(x, y):
+                 yield step
++            yield ActionStepDelay(random.uniform(2.0, 3.0))
++
++        LOGGER.warning("end_game_iter reached max_iters (25) without matching MAIN_MENU; stopping safely.")
+             
+     def automate_join_game(self):
+         """ Automate join next game """
 diff --git a/game/browser.py b/game/browser.py
 index ac8a0ee..82abee4 100644
 --- a/game/browser.py
