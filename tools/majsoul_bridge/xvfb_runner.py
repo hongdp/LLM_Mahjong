@@ -15,6 +15,8 @@ Modes:
                       graceful finish-current-match stop, and fail-safe pause on login loss/CAPTCHA.
   --mode smoke      : Offline E2E smoke test under Xvfb verifying bot server, mitmproxy,
                       and Playwright Chromium WebGL2 boot & shutdown cleanly.
+  --mode maka       : Enter lobby via saved browser_data/creds and run strict UI-only MAKA
+                      calibration (`--maka-probe`) or calibrated report pass.
 """
 
 from __future__ import annotations
@@ -50,6 +52,18 @@ from majsoul_creds import (  # noqa: E402
     DEFAULT_CREDS_PATH,
     load_creds,
     mask_username,
+)
+from maka_ui import (  # noqa: E402
+    MakaConfig,
+    MakaCoords,
+    _load_rgb,
+    _ui_click,
+    is_gameover_ok_button,
+    is_lobby_bottom_bar,
+    is_shop_screen,
+    parse_probe_clicks,
+    run_maka_probe,
+    run_maka_ui_pass,
 )
 from schedule_policy import (  # noqa: E402
     DailyState,
@@ -700,6 +714,138 @@ def run_smoke_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     return 0
 
 
+def _wait_for_lobby_after_session(bm, timeout_s: float = 35.0) -> bool:
+    """Wait for lobby after a drained match, clicking Confirm only on verified scoreboard."""
+    from game.img_proc import ImgTemp
+
+    deadline = time.time() + timeout_s
+    ok_clicked = 0
+    while time.time() < deadline:
+        png = None
+        try:
+            png = bm.browser.screen_shot()
+        except Exception:
+            png = None
+        im = _load_rgb(png)
+        if is_shop_screen(im):
+            log("Post-session MAKA: Shop screen detected; aborting return-to-lobby clicks.")
+            return False
+        if is_lobby_bottom_bar(im):
+            return True
+        try:
+            mm_ok, _ = bm.automation.g_v.comp_temp(ImgTemp.MAIN_MENU)
+            if mm_ok:
+                return True
+        except Exception:
+            pass
+        if is_gameover_ok_button(im) and ok_clicked < 2:
+            log("Post-session MAKA: verified scoreboard Confirm button; clicking (1170, 660)...")
+            _ui_click(bm, 1170, 660)
+            ok_clicked += 1
+            time.sleep(3.0)
+            continue
+        time.sleep(2.0)
+    return False
+
+
+def _maka_coords_path(args: argparse.Namespace) -> str:
+    return args.maka_coords or os.path.join(args.exp_dir, "maka_coords.json")
+
+
+def run_maka_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
+    configure_mc_env(args.mc_dir, args.chrome_exec)
+    _configure_mc_logger()
+    svc.start_xvfb(args.display)
+    if args.attach_vnc:
+        svc.start_vnc(args.display, args.vnc_port)
+    svc.start_bot_server(
+        args.bot_python, args.ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+    )
+    from bot_manager import BotManager
+    from game.img_proc import ImgTemp
+
+    st = build_mc_settings(args, enable_automation=False, auto_join=False, ms_url=args.ms_url)
+    bm = BotManager(st)
+    svc.bm = bm
+    bm.start()
+
+    start_ts = time.time()
+    deadline = start_ts + float(args.login_timeout_sec)
+    cred_fallback_tried = False
+    in_lobby = False
+    while time.time() < deadline:
+        if bm.main_thread_exception is not None:
+            log(f"MAKA mode BotManager error: {bm.main_thread_exception}")
+            return 2
+        if not cred_fallback_tried and bm.lobby_flow_id is None and (time.time() - start_ts) >= 20.0:
+            if Path(args.creds_path).expanduser().exists() and bm.browser.is_page_normal():
+                if _is_majsoul_cn_login_ready(bm.browser.screen_shot()):
+                    cred_fallback_tried = True
+                    try:
+                        creds = load_creds(Path(args.creds_path))
+                        log(f"MAKA mode: attempting single-shot credential fallback for {mask_username(creds['username'])}")
+                        time.sleep(1.5)
+                        done = threading.Event()
+                        res: dict = {}
+                        bm.browser._action_queue.put(
+                            lambda c=creds, r=res, d=done: _run_cred_login_in_browser_thread(
+                                bm, c["username"], c["password"], r, d
+                            )
+                        )
+                        if done.wait(timeout=30.0):
+                            log(
+                                "MAKA mode credential fallback summary: "
+                                f"ok={res.get('ok')} strategy={res.get('strategy')} "
+                                f"submit={res.get('submit_action')} err={res.get('error')}"
+                            )
+                        else:
+                            log("MAKA mode credential fallback timed out waiting for browser thread (30s)")
+                    except Exception as e:
+                        log(f"MAKA mode credential fallback error: {type(e).__name__}")
+        im = None
+        try:
+            im = _load_rgb(bm.browser.screen_shot())
+        except Exception:
+            im = None
+        if is_lobby_bottom_bar(im):
+            in_lobby = True
+            break
+        try:
+            mm_ok, _ = bm.automation.g_v.comp_temp(ImgTemp.MAIN_MENU)
+            if mm_ok:
+                in_lobby = True
+                break
+        except Exception:
+            pass
+        if bm.lobby_flow_id is not None and (time.time() - start_ts) >= 15.0 and im is not None:
+            in_lobby = True
+            break
+        time.sleep(2.0)
+
+    if not in_lobby:
+        _save_diagnostic_png(bm, args.exp_dir, "maka_login_timeout.png", args.display)
+        log(f"MAKA_MODE_TIMEOUT: lobby not reached within {args.login_timeout_sec}s")
+        return 2
+
+    log("MAKA mode: lobby reached; settling 3.0s...")
+    time.sleep(3.0)
+    coords = MakaCoords.load(_maka_coords_path(args))
+    if args.maka_probe or args.maka_probe_clicks:
+        extra = parse_probe_clicks(args.maka_probe_clicks)
+        summary = run_maka_probe(bm, args.exp_dir, coords, extra_clicks=extra, log_fn=log)
+        log(f"MAKA_PROBE_SUMMARY: {json.dumps(summary, ensure_ascii=False)}")
+        return 0 if summary.get("ok") else 2
+
+    cfg = MakaConfig(
+        daily_limit=args.maka_daily_limit,
+        max_per_session=args.maka_max_per_session,
+        wait_report_sec=args.maka_wait_sec,
+    )
+    summary = run_maka_ui_pass(bm, args.exp_dir, cfg, coords, log_fn=log)
+    log(f"MAKA_PASS_SUMMARY: {json.dumps(summary, ensure_ascii=False)}")
+    return 0 if summary.get("ok") else 2
+
+
 def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
     os.makedirs(args.exp_dir, exist_ok=True)
     state_path = os.path.join(args.exp_dir, "scheduler_state.json")
@@ -869,6 +1015,22 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         session_sec = time.time() - session_start_ts
         json_delta = max(0, count_game_jsons(args.exp_dir) - start_json_count)
         session_games = max(transition_games, json_delta)
+        if args.auto_maka:
+            try:
+                log("Post-session MAKA: waiting up to 35s for lobby...")
+                if _wait_for_lobby_after_session(bm, timeout_s=35.0):
+                    maka_cfg = MakaConfig(
+                        daily_limit=args.maka_daily_limit,
+                        max_per_session=args.maka_max_per_session,
+                        wait_report_sec=args.maka_wait_sec,
+                    )
+                    maka_coords = MakaCoords.load(_maka_coords_path(args))
+                    maka_res = run_maka_ui_pass(bm, args.exp_dir, maka_cfg, maka_coords, log_fn=log)
+                    log(f"Post-session MAKA summary: {json.dumps(maka_res, ensure_ascii=False)}")
+                else:
+                    log("Post-session MAKA skipped: lobby not reached within 35s.")
+            except Exception as e:
+                log(f"Post-session MAKA warning (ignored so cooldown persists): {type(e).__name__}: {e}")
         svc.stop_bot_manager()
         cd_sec = record_session_end(
             time.time(),
@@ -889,7 +1051,7 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Linux Xvfb runner for Majsoul + LLM_Mahjong")
-    p.add_argument("--mode", choices=["login", "cred-login", "run", "smoke"], required=True)
+    p.add_argument("--mode", choices=["login", "cred-login", "run", "smoke", "maka"], required=True)
     p.add_argument("--creds-path", default=str(DEFAULT_CREDS_PATH))
     p.add_argument("--mc-dir", default=DEFAULT_MC_DIR)
     p.add_argument("--bot-python", default=DEFAULT_BOT_PYTHON)
@@ -920,6 +1082,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-remaining-min", type=int, default=25)
     p.add_argument("--drain-timeout-min", type=int, default=45)
     p.add_argument("--login-timeout-sec", type=int, default=240)
+    p.add_argument("--auto-maka", action="store_true", help="Run strict UI-only MAKA pass after each session drains")
+    p.add_argument("--maka-daily-limit", type=int, default=5)
+    p.add_argument("--maka-max-per-session", type=int, default=3)
+    p.add_argument("--maka-wait-sec", type=int, default=75)
+    p.add_argument("--maka-coords", default="")
+    p.add_argument("--maka-probe", action="store_true", help="Open 牌譜屋 and save gridded calibration screenshots")
+    p.add_argument("--maka-probe-clicks", default="", help="Semicolon-separated 'x,y,wait' extra clicks in 1280x720 ref space")
     return p.parse_args()
 
 
@@ -943,6 +1112,8 @@ def main() -> int:
             return run_cred_login_mode(args, svc)
         if args.mode == "smoke":
             return run_smoke_mode(args, svc)
+        if args.mode == "maka":
+            return run_maka_mode(args, svc)
         return run_schedule_mode(args, svc)
     finally:
         svc.cleanup()
