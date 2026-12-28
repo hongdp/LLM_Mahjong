@@ -25,6 +25,13 @@ REF_W = 1280
 REF_H = 720
 DEFAULT_LOBBY_PAIPU_BTN: tuple[int, int] = (925, 665)
 MAX_PROCESSED_HISTORY = 200
+MAKA_ACTION_BTN_BOX: tuple[int, int, int, int] = (520, 455, 760, 535)
+MAKA_BADGE_BOXES: tuple[tuple[int, int, int, int], ...] = (
+    (500, 326, 530, 359),
+    (944, 326, 974, 359),
+    (500, 365, 530, 398),
+    (944, 365, 974, 398),
+)
 
 
 def _atomic_write_json(path: str, payload: dict) -> None:
@@ -165,18 +172,22 @@ class MakaState:
             return 0
         return max(0, int(cfg.daily_limit) - int(self.daily_triggers))
 
-    def pending_game_files(self, games_dir: str) -> list[str]:
+    def all_game_files(self, games_dir: str) -> list[str]:
         if not games_dir or not os.path.isdir(games_dir):
             return []
-        seen = set(self.processed_game_files)
-        names = [
-            name
-            for name in os.listdir(games_dir)
-            if name.endswith(".json") and name not in seen
-        ]
+        names = [name for name in os.listdir(games_dir) if name.endswith(".json")]
         # game_YYYYMMDD_HHMMSS_seatX.json sorts newest-first in reverse order
         names.sort(reverse=True)
         return names
+
+    def pending_game_files(self, games_dir: str) -> list[str]:
+        seen = set(self.processed_game_files)
+        return [name for name in self.all_game_files(games_dir) if name not in seen]
+
+    def visible_pending_rows(self, games_dir: str, n_rows: int) -> list[tuple[int, str]]:
+        seen = set(self.processed_game_files)
+        recent = self.all_game_files(games_dir)[: max(0, int(n_rows))]
+        return [(idx, name) for idx, name in enumerate(recent) if name not in seen]
 
     def can_trigger(self, cfg: MakaConfig, games_dir: str) -> tuple[bool, str]:
         if self.quota_exhausted:
@@ -287,24 +298,67 @@ def is_gameover_ok_button(im) -> bool:
     return hits >= 6
 
 
+def _scale_box(im, box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    iw, ih = im.size
+    x0, y0, x1, y1 = box
+    sx0 = max(0, min(iw - 1, int(round(iw * x0 / REF_W))))
+    sy0 = max(0, min(ih - 1, int(round(ih * y0 / REF_H))))
+    sx1 = max(sx0 + 1, min(iw, int(round(iw * x1 / REF_W))))
+    sy1 = max(sy0 + 1, min(ih, int(round(ih * y1 / REF_H))))
+    return sx0, sy0, sx1, sy1
+
+
+def is_maka_modal_action_btn(im, min_gold_pixels: int = 800) -> bool:
+    """Calibrated detector for the gold 開始分析 / 進入牌譜 button inside the MAKA modal."""
+    if im is None or is_shop_screen(im):
+        return False
+    sx0, sy0, sx1, sy1 = _scale_box(im, MAKA_ACTION_BTN_BOX)
+    gold = 0
+    for yy in range(sy0, sy1, 2):
+        for xx in range(sx0, sx1, 2):
+            r, g, b = im.getpixel((xx, yy))
+            if r > 220 and g > 180 and b < 150:
+                gold += 1
+                if gold >= min_gold_pixels:
+                    return True
+    return False
+
+
+def is_maka_report_ready(im, min_bright_per_badge: int = 50, min_badges: int = 3) -> bool:
+    """Calibrated detector checking the 4 player MAKA grade badges inside the modal."""
+    if im is None or is_shop_screen(im):
+        return False
+    matched = 0
+    for box in MAKA_BADGE_BOXES:
+        sx0, sy0, sx1, sy1 = _scale_box(im, box)
+        bright = 0
+        for yy in range(sy0, sy1):
+            for xx in range(sx0, sx1):
+                r, g, b = im.getpixel((xx, yy))
+                if r + g + b > 420:
+                    bright += 1
+                    if bright >= min_bright_per_badge:
+                        break
+            if bright >= min_bright_per_badge:
+                break
+        if bright >= min_bright_per_badge:
+            matched += 1
+    return matched >= min_badges
+
+
 def has_jade_cost_indicator(
     im,
     box: tuple[int, int, int, int] | None = None,
     min_pixels: int = 18,
 ) -> bool:
-    """Conservative blue-jade-orb detector inside a confirmation modal region.
+    """Conservative blue-jade-orb detector strictly inside the action button region.
 
-    Returns False when `im` is None. Used to bail out before clicking Confirm
-    if a paid/jade confirmation dialog appears unexpectedly.
+    Returns False when `im` is None. Defaults to MAKA_ACTION_BTN_BOX (520, 455, 760, 535)
+    where real free-quota MAKA modals contain <=1 blue pixel vs >=18 for a jade orb.
     """
     if im is None:
         return False
-    x0, y0, x1, y1 = box if box is not None else (420, 220, 860, 520)
-    iw, ih = im.size
-    sx0 = max(0, min(iw - 1, int(round(iw * x0 / REF_W))))
-    sy0 = max(0, min(ih - 1, int(round(ih * y0 / REF_H))))
-    sx1 = max(sx0 + 1, min(iw, int(round(iw * x1 / REF_W))))
-    sy1 = max(sy0 + 1, min(ih, int(round(ih * y1 / REF_H))))
+    sx0, sy0, sx1, sy1 = _scale_box(im, box if box is not None else MAKA_ACTION_BTN_BOX)
     crop = im.crop((sx0, sy0, sx1, sy1))
     cw, ch = crop.size
     hits = 0
@@ -544,6 +598,11 @@ def run_maka_ui_pass(
         log_fn("MAKA coords marked calibrated but missing row_maka_btns or confirm_trigger_btn; aborting.")
         return {"ok": False, "reason": "incomplete_coords", "triggered": 0}
 
+    visible_rows = state.visible_pending_rows(games_dir, len(coords.row_maka_btns))
+    if not visible_rows:
+        log_fn(f"MAKA pass skipped: no pending games in top {len(coords.row_maka_btns)} visible rows.")
+        return {"ok": True, "reason": "no_visible_pending_rows", "triggered": 0}
+
     shots_dir = os.path.join(exp_dir, "maka_shots", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
     png0, _ = _capture_step(bm, shots_dir, "00_lobby")
     im0 = _load_rgb(png0)
@@ -565,37 +624,76 @@ def run_maka_ui_pass(
         log_fn("MAKA pass HARD ABORT: Shop screen detected after opening 牌譜.")
         return {"ok": False, "reason": "shop_detected", "triggered": 0}
 
-    pending = state.pending_game_files(games_dir)
     n_target = min(
         cfg.max_per_session,
         state.remaining_quota(cfg),
-        len(pending),
-        len(coords.row_maka_btns),
+        len(visible_rows),
     )
     triggered = 0
     records: list[dict] = []
 
     try:
-        for idx in range(n_target):
-            game_file = pending[idx]
+        for step_i in range(n_target):
+            row_idx, game_file = visible_rows[step_i]
             cur_png = bm.browser.screen_shot()
             if is_shop_screen(_load_rgb(cur_png)):
                 log_fn("MAKA pass HARD ABORT: Shop screen detected inside loop.")
                 return {"ok": False, "reason": "shop_detected", "triggered": triggered}
 
-            rx, ry = coords.row_maka_btns[idx]
-            log_fn(f"MAKA [{idx + 1}/{n_target}] opening row ({rx}, {ry}) for {game_file}")
+            rx, ry = coords.row_maka_btns[row_idx]
+            log_fn(
+                f"MAKA [{step_i + 1}/{n_target}] opening row {row_idx} ({rx}, {ry}) for {game_file}"
+            )
             rc = _ui_click(bm, rx, ry)
             if not rc.get("ok"):
                 log_fn(f"MAKA row click failed: {rc}")
                 break
             time.sleep(cfg.settle_sec)
 
-            modal_png, modal_path = _capture_step(bm, shots_dir, f"row{idx}_modal")
+            modal_png, modal_path = _capture_step(bm, shots_dir, f"row{row_idx}_modal")
             modal_im = _load_rgb(modal_png)
             if is_shop_screen(modal_im):
                 log_fn("MAKA pass HARD ABORT: Shop screen detected after row click.")
                 return {"ok": False, "reason": "shop_detected", "triggered": triggered}
+
+            if is_maka_report_ready(modal_im):
+                grade_crop_path = None
+                if modal_png and coords.grade_crop_box is not None:
+                    grade_crop_path = _save_crop(
+                        modal_png,
+                        coords.grade_crop_box,
+                        os.path.join(shots_dir, f"row{row_idx}_grade_crop.png"),
+                    )
+                state.mark_processed(game_file)
+                state.last_run_ts = time.time()
+                state.save_atomic(state_path)
+                entry = {
+                    "game_file": game_file,
+                    "row_idx": row_idx,
+                    "status": "already_ready",
+                    "screenshot": modal_path,
+                    "list_screenshot": list_path,
+                    "grade_crop": grade_crop_path,
+                    "daily_triggers": state.daily_triggers,
+                }
+                state.record_attempt(exp_dir, entry)
+                records.append(entry)
+                log_fn(
+                    f"MAKA [{step_i + 1}/{n_target}] row {row_idx} already analyzed; captured without clicking 進入牌譜."
+                )
+                if coords.report_back_btn is not None:
+                    _ui_click(bm, *coords.report_back_btn)
+                    time.sleep(1.5)
+                continue
+
+            if not is_maka_modal_action_btn(modal_im):
+                log_fn(
+                    f"MAKA modal action button not detected on row {row_idx}; skipping safely."
+                )
+                if coords.cancel_modal_btn is not None:
+                    _ui_click(bm, *coords.cancel_modal_btn)
+                    time.sleep(1.0)
+                continue
 
             if has_jade_cost_indicator(modal_im):
                 log_fn("MAKA jade-cost indicator detected; cancelling and marking quota_exhausted.")
@@ -607,7 +705,7 @@ def run_maka_ui_pass(
                 state.save_atomic(state_path)
                 entry = {
                     "game_file": game_file,
-                    "row_idx": idx,
+                    "row_idx": row_idx,
                     "status": "quota_exhausted",
                     "screenshot": modal_path,
                 }
@@ -627,29 +725,35 @@ def run_maka_ui_pass(
             state.save_atomic(state_path)
             triggered += 1
 
-            # Poll/wait for MAKA report rendering
+            # Early-exit poll every 5s up to wait_report_sec for MAKA grade badges
             deadline = time.time() + max(5, int(cfg.wait_report_sec))
             report_png = None
             report_path = None
+            ready = False
             while time.time() < deadline:
-                time.sleep(min(10.0, max(1.0, deadline - time.time())))
-                report_png, report_path = _capture_step(bm, shots_dir, f"row{idx}_report")
-                if is_shop_screen(_load_rgb(report_png)):
+                time.sleep(min(5.0, max(1.0, deadline - time.time())))
+                report_png, report_path = _capture_step(bm, shots_dir, f"row{row_idx}_report")
+                report_im = _load_rgb(report_png)
+                if is_shop_screen(report_im):
                     log_fn("MAKA pass HARD ABORT: Shop screen detected while waiting for report.")
                     return {"ok": False, "reason": "shop_detected", "triggered": triggered}
+                if is_maka_report_ready(report_im):
+                    ready = True
+                    break
 
             grade_crop_path = None
             if report_png and coords.grade_crop_box is not None:
                 grade_crop_path = _save_crop(
                     report_png,
                     coords.grade_crop_box,
-                    os.path.join(shots_dir, f"row{idx}_grade_crop.png"),
+                    os.path.join(shots_dir, f"row{row_idx}_grade_crop.png"),
                 )
 
+            status = "completed" if ready else "triggered_pending"
             entry = {
                 "game_file": game_file,
-                "row_idx": idx,
-                "status": "triggered",
+                "row_idx": row_idx,
+                "status": status,
                 "screenshot": report_path or modal_path,
                 "list_screenshot": list_path,
                 "grade_crop": grade_crop_path,
@@ -658,13 +762,13 @@ def run_maka_ui_pass(
             state.record_attempt(exp_dir, entry)
             records.append(entry)
             log_fn(
-                f"MAKA [{idx + 1}/{n_target}] triggered OK for {game_file} "
+                f"MAKA [{step_i + 1}/{n_target}] {status} for row {row_idx} ({game_file}) "
                 f"(daily={state.daily_triggers}/{cfg.daily_limit}, shot={report_path})"
             )
 
             if coords.report_back_btn is not None:
                 _ui_click(bm, *coords.report_back_btn)
-                time.sleep(cfg.settle_sec)
+                time.sleep(1.5)
     finally:
         if coords.paipu_back_btn is not None:
             try:

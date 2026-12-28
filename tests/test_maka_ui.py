@@ -26,6 +26,8 @@ from maka_ui import (  # noqa: E402
     MakaState,
     has_jade_cost_indicator,
     is_lobby_bottom_bar,
+    is_maka_modal_action_btn,
+    is_maka_report_ready,
     is_shop_screen,
     parse_probe_clicks,
     run_maka_ui_pass,
@@ -79,6 +81,10 @@ def test_maka_state_rollover_and_quota(tmp_path: Path):
     ]
 
     st.mark_processed("game_20261227_170000_seat0.json")
+    assert st.visible_pending_rows(str(games_dir), 4) == [
+        (1, "game_20261227_160000_seat0.json"),
+        (2, "game_20261227_150000_seat0.json"),
+    ]
     st.daily_triggers = 2
     st.quota_exhausted = True
     st.save_atomic(str(state_path))
@@ -175,10 +181,10 @@ def test_image_guards_synthetic_and_grid(tmp_path: Path):
     assert has_jade_cost_indicator(dark) is False
     assert has_jade_cost_indicator(None) is False
 
-    # Synthetic jade orb inside modal region
+    # Synthetic jade orb strictly inside the action button region (520, 455, 760, 535)
     jade = Image.new("RGB", (1280, 720), (20, 20, 20))
-    for x in range(600, 624):
-        for y in range(360, 384):
+    for x in range(560, 584):
+        for y in range(480, 504):
             jade.putpixel((x, y), (30, 180, 240))
     assert has_jade_cost_indicator(jade) is True
 
@@ -208,6 +214,28 @@ def test_image_guards_on_real_screenshots():
     assert is_lobby_bottom_bar(gameover_vp) is False
     assert is_shop_screen(gameover_vp) is False
     assert maka_ui.is_gameover_ok_button(gameover_vp) is True
+
+
+def test_maka_modal_and_report_regression_real_screenshots():
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    modal_path = LIVE_DIR / "maka_shots/probe_20261227_185055/probe_02_after_1032_159.png"
+    report_path = LIVE_DIR / "maka_shots/probe_20261227_185237/probe_03_after_640_495.png"
+    if not modal_path.exists() or not report_path.exists():
+        pytest.skip("real MAKA modal/report screenshots not present")
+
+    modal_im = Image.open(modal_path).convert("RGB")
+    assert is_maka_modal_action_btn(modal_im) is True
+    assert has_jade_cost_indicator(modal_im) is False
+    assert is_maka_report_ready(modal_im) is False
+    assert is_shop_screen(modal_im) is False
+
+    report_im = Image.open(report_path).convert("RGB")
+    assert is_maka_modal_action_btn(report_im) is True
+    assert has_jade_cost_indicator(report_im) is False
+    assert is_maka_report_ready(report_im) is True
+    assert is_shop_screen(report_im) is False
 
 
 def test_xvfb_runner_parse_args_maka(monkeypatch):

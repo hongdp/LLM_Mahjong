@@ -817,9 +817,6 @@ def run_maka_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                 break
         except Exception:
             pass
-        if bm.lobby_flow_id is not None and (time.time() - start_ts) >= 15.0 and im is not None:
-            in_lobby = True
-            break
         time.sleep(2.0)
 
     if not in_lobby:
