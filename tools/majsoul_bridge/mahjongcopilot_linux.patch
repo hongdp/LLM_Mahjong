@@ -90,10 +90,10 @@ index 6a6f71b..184ee33 100644
          result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
          # Check if the command output indicates the certificate was found
 diff --git a/game/automation.py b/game/automation.py
-index 1646498..5179c01 100644
+index 1646498..c7c6935 100644
 --- a/game/automation.py
 +++ b/game/automation.py
-@@ -793,20 +793,89 @@ class Automation:
+@@ -793,20 +793,96 @@ class Automation:
          self._task.start_action_steps(self._end_game_iter(), None)
          return True
          
@@ -116,10 +116,16 @@ index 1646498..5179c01 100644
 +    def _is_shop_screen(self, im) -> bool:
 +        if im is None:
 +            return False
++        hdr1 = self._px(im, 70, 48)
++        hdr2 = self._px(im, 220, 48)
 +        s_tr = self._px(im, 1240, 55)
 +        s_m1 = self._px(im, 400, 48)
 +        s_m2 = self._px(im, 600, 60)
-+        return max(s_tr) < 60 and max(s_m1) < 65 and max(s_m2) < 65
++        return (
++            hdr1[0] > 175 and hdr1[1] > 135 and hdr1[2] < 170
++            and hdr2[0] > 175 and hdr2[1] > 135 and hdr2[2] < 170
++            and max(s_tr) < 65 and max(s_m1) < 65 and max(s_m2) < 65
++        )
 +
 +    def _is_lobby_bottom_bar(self, im) -> bool:
 +        if im is None:
@@ -137,11 +143,12 @@ index 1646498..5179c01 100644
 +        if im is None or self._is_shop_screen(im) or self._is_lobby_bottom_bar(im):
 +            return False
 +        hits = 0
-+        for ref_x in (1108, 1128, 1148, 1168, 1188):
-+            r, g, b = self._px(im, ref_x, 650)
-+            if r > 205 and g > 165 and b < 145 and (r - b) > 55:
-+                hits += 1
-+        return hits >= 4
++        for ref_x in (1100, 1145, 1190, 1235):
++            for ref_y in (640, 680):
++                r, g, b = self._px(im, ref_x, ref_y)
++                if r > 220 and g > 185 and b < 145 and (r - b) > 70:
++                    hits += 1
++        return hits >= 6
 +
      def _end_game_iter(self) -> Iterator[ActionStep]:
 -        # generate action steps for exiting a match until main menu tested
@@ -180,7 +187,7 @@ index 1646498..5179c01 100644
 +                continue
 +
 +            if self._is_gameover_ok_button(im):
-+                x, y = Positions.GAMEOVER[0]
++                x, y = (14.62, 8.25)  # exact center (1170, 660) of Confirm button
 +            else:
 +                x, y = (2.5, 4.5)  # harmless empty background spot to advance animations
 +            for step in self.steps_randomized_move_click(x, y):
