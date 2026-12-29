@@ -244,6 +244,8 @@ class ManagedServices:
         port: int,
         temperature: float,
         exp_dir: str,
+        rotate_ckpts: str = "",
+        rotate_state_path: str = "",
     ) -> dict:
         os.makedirs(exp_dir, exist_ok=True)
         games_dir = os.path.join(exp_dir, "games")
@@ -255,23 +257,28 @@ class ManagedServices:
         env["PYTHONPATH"] = WORKTREE_ROOT
         env["PYTHONUNBUFFERED"] = "1"
         srv_log = open(srv_log_path, "a", encoding="utf-8")
+        cmd = [
+            bot_python,
+            os.path.join(WORKTREE_ROOT, "scripts", "serve_mjai_bot.py"),
+            "--ckpt",
+            ckpt,
+            "--host",
+            host,
+            "--port",
+            str(port),
+            "--temperature",
+            str(temperature),
+            "--log",
+            log_jsonl,
+            "--games-dir",
+            games_dir,
+        ]
+        if rotate_ckpts:
+            cmd.extend(["--rotate-ckpts", rotate_ckpts])
+            if rotate_state_path:
+                cmd.extend(["--rotate-state", rotate_state_path])
         self.bot_srv = subprocess.Popen(
-            [
-                bot_python,
-                os.path.join(WORKTREE_ROOT, "scripts", "serve_mjai_bot.py"),
-                "--ckpt",
-                ckpt,
-                "--host",
-                host,
-                "--port",
-                str(port),
-                "--temperature",
-                str(temperature),
-                "--log",
-                log_jsonl,
-                "--games-dir",
-                games_dir,
-            ],
+            cmd,
             cwd=WORKTREE_ROOT,
             env=env,
             stdout=srv_log,
@@ -885,8 +892,18 @@ def run_maka_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
             f"{_ckpt_model_name(active_ckpt)}"
         )
 
+    rotate_state_path = os.path.join(args.exp_dir, "per_game_rotate_state.json") if args.bot_rotate_ckpts else ""
+    if args.bot_rotate_ckpts:
+        log(f"Per-game model rotation enabled: {args.bot_rotate_ckpts}")
     svc.start_bot_server(
-        args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+        args.bot_python,
+        active_ckpt,
+        args.bot_host,
+        args.bot_port,
+        args.temperature,
+        args.exp_dir,
+        rotate_ckpts=args.bot_rotate_ckpts,
+        rotate_state_path=rotate_state_path,
     )
     from bot_manager import BotManager
     from game.img_proc import ImgTemp
@@ -1006,8 +1023,18 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
             f"{_ckpt_model_name(active_ckpt)}"
         )
 
+    rotate_state_path = os.path.join(args.exp_dir, "per_game_rotate_state.json") if args.bot_rotate_ckpts else ""
+    if args.bot_rotate_ckpts:
+        log(f"Per-game model rotation enabled: {args.bot_rotate_ckpts}")
     svc.start_bot_server(
-        args.bot_python, active_ckpt, args.bot_host, args.bot_port, args.temperature, args.exp_dir
+        args.bot_python,
+        active_ckpt,
+        args.bot_host,
+        args.bot_port,
+        args.temperature,
+        args.exp_dir,
+        rotate_ckpts=args.bot_rotate_ckpts,
+        rotate_state_path=rotate_state_path,
     )
     from bot_manager import BotManager
 
@@ -1250,6 +1277,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--bot-python", default=DEFAULT_BOT_PYTHON)
     p.add_argument("--ckpt", default=DEFAULT_CKPT)
     p.add_argument("--ckpt-queue", default="", help="Comma-separated .pt checkpoints rotated one per play session")
+    p.add_argument("--bot-rotate-ckpts", default="", help="Comma-separated .pt checkpoints alternated one per game inside serve_mjai_bot.py")
     p.add_argument("--chrome-exec", default=DEFAULT_CHROME)
     p.add_argument("--exp-dir", default=DEFAULT_EXP_DIR)
     p.add_argument("--ms-url", default="https://game.maj-soul.com/1/")

@@ -296,3 +296,59 @@ def test_serve_bot_override_tracking():
     st.flush_decisions()
     assert st.game_overrides == 3
     assert st.total_overrides == 3
+
+
+def test_serve_bot_per_game_rotation(tmp_path, monkeypatch):
+    import json
+    import pytest
+
+    pytest.importorskip("torch")
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    import scripts.serve_mjai_bot as smb
+
+    class _DummyPolicy:
+        def __init__(self, tag):
+            self.tag = tag
+
+    class _DummyBot:
+        def __init__(self, policy):
+            self.policy = policy
+            self.n_decisions = 0
+            self.game_record = {"kyokus": []}
+            self.on_game_end = None
+
+    monkeypatch.setattr(smb, "load_policy", lambda p, d, t: _DummyPolicy(p))
+    monkeypatch.setattr(smb, "MjaiDnnBot", _DummyBot)
+
+    p0 = str(tmp_path / "expA" / "m0.pt")
+    p1 = str(tmp_path / "expB" / "m1.pt")
+    state_file = str(tmp_path / "per_game_rotate_state.json")
+    games_dir = str(tmp_path / "games")
+
+    st = smb.State(p0, "cpu", 0.0, None, rotate_ckpts=[p0, p1], rotate_state_path=state_file)
+    st.games_dir = games_dir
+    st.temperature = 0.0
+
+    seen_names = []
+    for step in range(4):
+        st.select_model_for_new_game()
+        seen_names.append(st.name)
+        st.bot.n_decisions = 10
+        st._write_game({"seat": step % 4, "kyokus": []})
+
+    assert seen_names == ["expA/m0.pt", "expB/m1.pt", "expA/m0.pt", "expB/m1.pt"]
+    assert st._prior_decisions + st.bot.n_decisions == 40
+
+    saved_jsons = sorted(os.listdir(games_dir))
+    assert len(saved_jsons) == 4
+    stamped = [json.load(open(os.path.join(games_dir, fn)))["model_name"] for fn in saved_jsons]
+    # Note: files within the same second overwrite the same timestamp filename; check rotate state too.
+    assert json.loads(open(state_file).read())["next_index"] == 2
+    assert set(stamped).issubset({"expA/m0.pt", "expB/m1.pt"})
+
+    # Reload picks up next_index=2 -> expA/m0.pt
+    st2 = smb.State(p0, "cpu", 0.0, None, rotate_ckpts=[p0, p1], rotate_state_path=state_file)
+    st2.select_model_for_new_game()
+    assert st2.name == "expA/m0.pt"
+    assert json.loads(open(state_file).read())["next_index"] == 1
