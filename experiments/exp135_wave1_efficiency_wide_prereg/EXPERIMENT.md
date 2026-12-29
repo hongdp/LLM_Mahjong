@@ -1,6 +1,6 @@
 # exp135：Wave 1 — 纯血从零效率杠杆、`ConvFormer46v2` 与 128-tile 宽浅架构（`0 → 32M`）
 
-- **Date**: 2026-12-26 PST  **Status**: running（`p1/p2` `22:55 PST`，`p3` `Secure 4090` `23:23 PST`）
+- **Date**: 2026-12-26 PST  **Status**: done（2026-12-28 20:29 PST 全 6 臂完赛，3 台 pod `p1/p2/p3` 全部删机并确认 `404`，零在跑云机；本机 `2×10k` 自动评测 `ALL_DONE`）
 - **Git**: `0e3bbd5`（本地 worktree `claude/rl-model-defense-learning-8fb5c0`；通过 `repo.tgz` 投递，**不 `git push`**）
 - **Env**: RunPod **Community** `2× RTX 5080 16GB`（`$0.39/h` 各一台，`p1=zztayinmzd01p0`, `p2=o7179p7gtywhyr`）+ **Secure** `1× RTX 4090 24GB`（`$0.89/h`，`EUR-IS-2`，`p3=adg1akv07ie3fk`）；全 6 臂 `--fp8`（`proj_ffn2`）`--async_rollout` `nomps`、`torch 2.8.0+cu128`、**纯从零零权重、零凭据**
 - **Approval**: 用户 2026-12-26 批准 Wave 0–2 预算与有货启动 Wave 1，并裁定**禁选 L40S（除非刚需大显存）**、**Community 无货时允许回退 Secure**
@@ -83,11 +83,31 @@
     - `p3`（`adg1akv07ie3fk`, **Secure RTX 4090**, `$0.89/h`）：`0.02–0.03M`, `eff=183k` → `W1 187.5` + `W2 127.7` = **`315.2 g/s`**（`15.9/24.6 GiB`, `100%`, `373 W`）→ **比 `L40S`（`254.1 g/s`, `$0.79/h`）快 `+24.0%` 且单局便宜 `9.2%`**！成熟 `~444 g/s`（`W1` `~33.7h`，`W2` 单跑至 `~43.1h`），`32M` **`~$38.4`**（富余 `stopAt` `16h`）/ `16M` **`~$19.2`**。
 
 ## Results
+全 6 臂（FP8 `proj_ffn2`, `--async_rollout nomps`）均完成 `32M` 局并通过 MD5 校验，3 台 pod（`p1=zztayinmzd01p0`, `p2=o7179p7gtywhyr`, `p3=adg1akv07ie3fk`）均已 `delete-pod` 并验证 `404`（`list-pods` 确认 `0` 台运行中）。本机 RTX 4080（`$0`，`T=0` 复式 `2v2` 对 `bc49`，`seed 101112000 + 101132000`，合计 `n=20,000` 牌山）结果如下：
+
+| 臂 | 架构 / 唯一改动 | `16M` (`10k`) | `32M` 合并 `share` (`20k`) | `32M` `pts/wall` | 配对 `Δ vs W1-C0` | 预注册判决 |
+|---|---|---:|---:|---:|---|---|
+| **`W1-C0`** | `M (160×6, 2.0M)` FP8 基线 | `0.4491` | **`0.4692 ± 0.0033`** | `-870 ± 100` | ref（vs 历史 BF16 `0.481`：`-1.18 pp`） | **FP8 Sanity PASS**（`±1.5 pp` 内） |
+| **`W1-A1`** | `ConvFormer46v2 (m83_b21)` | `0.4532` | **`0.4721 ± 0.0033`** | `-781 ± 97` | **`+0.29 ± 0.41 pp`**（`z=+0.71`）, `+90 ± 122 pts` | **H0**（Wave 1 最高，方向与 `exp136 B2` 一致） |
+| **`W1-A3`** | `--dup_k 4`（牌山多样性 ×2） | `0.4544` | `0.4690 ± 0.0033` | `-744 ± 96` | `-0.02 ± 0.41 pp`（`z=-0.05`）, `+126 ± 120 pts` | **H0**（打平） |
+| **`W1-A2`** | `--ppo_epochs 2 --target_kl 0.015` | `0.4293` | `0.4487 ± 0.0033` | `-1690 ± 102` | **`-2.05 ± 0.42 pp`**（`z=-4.83`）, `-819 ± 127 pts` | **H0（明确负向）** |
+| **`W1-W1`** | 宽浅 `WM (256×6, 5.05M)` | `0.4492` | `0.4636 ± 0.0033` | `-1054 ± 98` | `-0.56 ± 0.41 pp`（`z=-1.36`）, `-184 ± 121 pts` | **H0** |
+| **`W1-W2`** | 宽浅 `WXL (384×6, 11.26M)` | `0.4450` | `0.4663 ± 0.0033` | `-830 ± 99` | `-0.28 ± 0.41 pp`（`z=-0.69`）, `+40 ± 121 pts` | **H0**（vs `exp125 XL 0.475`：`-0.87 pp`） |
+
+*(注：`W1-W2` 两段 `10k` 为 `0.4703 / 0.4625`；`p3` 独占 4090 后 `W2` 稳态提速至 `315–318 局/s`，`20:29:29 PST` 落地 `DONE_ALL`，总运行 `~45.2h ≈ $40.22`。)*
 
 ## Conclusion
+- **FP8 `proj_ffn2` 从零 `0→32M` 可用（PASS）**：`W1-C0 = 0.4692` 落在历史 BF16 `0.481 ± 1.5 pp` 容忍带内，无灾难性累积漂移。
+- **结构轴 `m83_b21` 是两轮唯一一致正向信号**：`W1-A1` 在 `32M` 为全 6 臂最高（`+0.29 pp`），且在成熟策略热启动（`exp136 W2-B2`）上兑现为 **`+432 ± 142` uma（`z=+3.05`）** 并加冕新纯血冠军。
+- **多 epoch 复用（`ppo_epochs=2`）明确判负（`-2.05 pp`, `z=-4.83`）**；`dup_k=4` 无可测胜率增益（`-0.02 pp`）。
+- **宽浅扩容（`WM 5.05M` / `WXL 11.26M`）在 `32M` 均未兑现红利**（均略低于 `M 2.0M`，`WXL` 亦低于历史深窄 `XL 0.475` `-0.87 pp`）：再次说明 **在 `32M` 样本量级，瓶颈不在模型容量而在样本/策略效率**，性价比远不如小模型长训 + `m83_b21` 架构升级。
+- **范围戳**：单种子、`0→32M`、FP8 `proj_ffn2`、`T=0` 对 `bc49` `20,000` 牌山；大模型在远大于 `32M` 规模下是否反超未测。
 
 ## Artifacts
 | Path | Description |
 |---|---|
-| `experiments/exp135_ops/` | `pod_boot.sh`、`wave0_calib_c.py`、`wave0_calib_s.py` |
+| `experiments/exp135_ops/` | `pod_boot.sh`、`eval_loop_exp135.sh`、`wave0_calib_c.py`、`wave0_calib_s.py` |
+| `/data/LLM_Mahjong/experiments/exp135_eval/autoeval.log` | 全 9 臂（`exp135` + `exp136`）自动评测总日志（`ALL_DONE`） |
+| `/data/LLM_Mahjong/experiments/exp135_{C0,A1,A2,A3,W1,W2}/` | `16M / 32M / final` 权重与 `milestones.md5` |
+| `/data/LLM_Mahjong/experiments/exp135_pull_{p1,p2,p3}/` | 镜像心跳、训练日志与 `DONE_ALL` |
 | `/data/LLM_Mahjong/experiments/probes/exp135_stage/` | `repo.tgz`、云端编出的 `riichi_rs` wheel、Wave 0 日志与 `wave0_calib_*.json` |
