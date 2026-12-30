@@ -669,7 +669,11 @@ def main():
             print("   --reset_optimizer: Adam moments discarded (warm restart)", flush=True)
         elif "optimizer" in blob and not widened:
             opt.load_state_dict(blob["optimizer"])
-            print("   optimizer moments restored", flush=True)
+            for i_, g_ in enumerate(opt.param_groups):
+                lr_i = args.posture_lr if (i_ == 1 and pb is not None and not args.posture_freeze) else args.lr
+                g_["lr"] = lr_i
+                g_["base_lr"] = lr_i
+            print(f"   optimizer moments restored (lr overridden to {args.lr})", flush=True)
         elif not widened:
             print("   (checkpoint has no optimizer state; Adam moments restart)",
                   flush=True)
