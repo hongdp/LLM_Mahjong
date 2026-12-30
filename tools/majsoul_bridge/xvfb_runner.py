@@ -66,6 +66,10 @@ from maka_ui import (  # noqa: E402
     run_maka_probe,
     run_maka_ui_pass,
 )
+from rewards_ui import (  # noqa: E402
+    RewardsConfig,
+    run_rewards_ui_pass,
+)
 from schedule_policy import (  # noqa: E402
     DailyState,
     ScheduleConfig,
@@ -1232,6 +1236,16 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                     log("Post-session MAKA skipped: lobby not reached within 90s.")
             except Exception as e:
                 log(f"Post-session MAKA warning (ignored so cooldown persists): {type(e).__name__}: {e}")
+        if args.auto_claim_rewards:
+            try:
+                log("Post-session rewards: waiting up to 60s for lobby...")
+                if _wait_for_lobby_after_session(bm, timeout_s=60.0):
+                    rewards_res = run_rewards_ui_pass(bm, args.exp_dir, RewardsConfig(), log_fn=log)
+                    log(f"Post-session rewards summary: {json.dumps(rewards_res, ensure_ascii=False)}")
+                else:
+                    log("Post-session rewards skipped: lobby not reached within 60s.")
+            except Exception as e:
+                log(f"Post-session rewards warning (ignored so cooldown persists): {type(e).__name__}: {e}")
         svc.stop_bot_manager()
         cd_sec = record_session_end(
             time.time(),
@@ -1305,6 +1319,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--drain-timeout-min", type=int, default=45)
     p.add_argument("--login-timeout-sec", type=int, default=240)
     p.add_argument("--auto-maka", action="store_true", help="Run strict UI-only MAKA pass after each session drains")
+    p.add_argument("--auto-claim-rewards", action="store_true", help="Run strict UI-only free reward claim pass after post-session MAKA")
     p.add_argument("--maka-daily-limit", type=int, default=5)
     p.add_argument("--maka-max-per-session", type=int, default=3)
     p.add_argument("--maka-wait-sec", type=int, default=75)
