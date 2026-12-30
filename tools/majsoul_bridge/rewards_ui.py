@@ -174,6 +174,44 @@ LOBBY_MAIL_WARM_BOX: tuple[int, int, int, int] = (955, 28, 1015, 78)
 LOBBY_RANK_BANNER_BOX: tuple[int, int, int, int] = (735, 165, 1065, 265)
 
 
+LOADING_DARK_TOP_BOX: tuple[int, int, int, int] = (0, 610, 1280, 650)
+LOADING_DARK_BOT_BOX: tuple[int, int, int, int] = (0, 680, 1280, 720)
+
+
+def is_loading_screen(im) -> bool:
+    """Detect Majsoul full-screen loading transition (dark bottom band + white progress bar)."""
+    if im is None or is_lobby_bottom_bar(im):
+        return False
+    w, h = im.size
+    if w <= 0 or h <= 0:
+        return False
+
+    def _dark_frac(box: tuple[int, int, int, int]) -> float:
+        sx0, sy0, sx1, sy1 = _scale_box(im, box)
+        px = list(_iter_pixels(im.crop((sx0, sy0, sx1, sy1))))
+        if not px:
+            return 0.0
+        return sum(1 for r, g, b in px if max(r, g, b) < 60) / len(px)
+
+    if _dark_frac(LOADING_DARK_TOP_BOX) < 0.20 or _dark_frac(LOADING_DARK_BOT_BOX) < 0.20:
+        return False
+
+    x_step = max(1, w // 160)
+    left_limit = max(1, int(w * 0.12))
+    for ref_y in range(664, 676):
+        sy = min(h - 1, max(0, int(ref_y * h / REF_H)))
+        full_xs = range(0, w, x_step)
+        full_white = sum(1 for x in full_xs if min(_px(im, x, sy)[:3]) > 220) / max(1, len(full_xs))
+        if full_white >= 0.20:
+            return True
+        if full_white >= 0.08:
+            left_xs = range(0, left_limit, max(1, left_limit // 24))
+            left_white = sum(1 for x in left_xs if min(_px(im, x, sy)[:3]) > 220) / max(1, len(left_xs))
+            if left_white >= 0.65:
+                return True
+    return False
+
+
 def is_rewards_lobby(im) -> bool:
     """Skin-independent Lobby detector compatible with seasonal Christmas/default skins."""
     if im is None or is_shop_screen(im):
@@ -249,7 +287,7 @@ class RewardsConfig:
     check_starlight: bool = True
     check_qingyun_daily: bool = True
     settle_sec: float = 1.5
-    qingyun_load_timeout_sec: float = 15.0
+    qingyun_load_timeout_sec: float = 45.0
     lobby_return_timeout_sec: float = 12.0
     max_bounty_claims: int = 6
 
@@ -323,11 +361,17 @@ def _wait_for_qingyun_loaded(bm, timeout_s: float) -> tuple[bool, object]:
         if is_shop_screen(cur_im):
             return False, cur_im
         elapsed = time.time() - start_ts
-        if elapsed >= 6.0 and not is_rewards_lobby(cur_im):
+        if elapsed >= 6.0 and not is_rewards_lobby(cur_im) and not is_loading_screen(cur_im):
             if _frame_diff_mean(prev_im, cur_im) < 25.0:
                 return True, cur_im
         prev_im = cur_im
-    return (not is_rewards_lobby(prev_im)) and (not is_shop_screen(prev_im)), prev_im
+    ok = (
+        prev_im is not None
+        and not is_rewards_lobby(prev_im)
+        and not is_shop_screen(prev_im)
+        and not is_loading_screen(prev_im)
+    )
+    return ok, prev_im
 
 
 def _finish_run(

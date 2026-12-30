@@ -426,3 +426,76 @@ def test_xvfb_runner_auto_claim_rewards_flag(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["xvfb_runner.py", "--mode", "run"])
     ns_default = xvfb_runner.parse_args()
     assert ns_default.auto_claim_rewards is False
+
+
+def _paint_loading_screen(pct: float = 0.38) -> Image.Image:
+    im = _new_canvas((40, 45, 75))
+    d = ImageDraw.Draw(im)
+    d.rectangle((0, 610, 1280, 720), fill=(25, 25, 30))
+    d.rectangle((0, 667, max(1, int(1280 * pct)), 672), fill=(250, 250, 250))
+    return im
+
+
+def test_is_loading_screen_synthetic_and_wait_behavior(monkeypatch):
+    # Synthetic loading screens (10%, 38%, 97%) -> True
+    for pct in (0.10, 0.38, 0.97):
+        assert rui.is_loading_screen(_paint_loading_screen(pct)) is True
+
+    # Non-loading lobby / plain dark bottom without bar -> False
+    assert rui.is_loading_screen(_paint_lobby(_new_canvas())) is False
+    im_dark = _new_canvas()
+    ImageDraw.Draw(im_dark).rectangle((0, 610, 1280, 720), fill=(20, 20, 25))
+    assert rui.is_loading_screen(im_dark) is False
+
+    # Fake clock so _wait_for_qingyun_loaded runs deterministically without sleeping
+    clock = {"t": 100.0}
+    monkeypatch.setattr(rui.time, "time", lambda: clock["t"])
+
+    def _fake_sleep(s):
+        clock["t"] += s
+
+    monkeypatch.setattr(rui.time, "sleep", _fake_sleep)
+
+    # Case 1: stalled loading screen throughout -> must return False on timeout
+    loading_im = _paint_loading_screen(0.38)
+    monkeypatch.setattr(rui, "_grab_rgb", lambda _bm: loading_im)
+    ok, _im = rui._wait_for_qingyun_loaded(object(), timeout_s=10.0)
+    assert ok is False
+
+    # Case 2: loading frames for first 10s, then stable loaded qingyun screen -> must wait and return True
+    loaded_im = _new_canvas((55, 65, 95))
+    calls = {"n": 0}
+
+    def _grab_transition(_bm):
+        calls["n"] += 1
+        return loading_im if clock["t"] - 100.0 < 10.0 else loaded_im
+
+    clock["t"] = 100.0
+    monkeypatch.setattr(rui, "_grab_rgb", _grab_transition)
+    ok2, im2 = rui._wait_for_qingyun_loaded(object(), timeout_s=20.0)
+    assert ok2 is True
+    assert clock["t"] - 100.0 >= 10.0
+    assert im2 is loaded_im
+
+
+def test_is_loading_screen_live_fixtures_if_present():
+    stalled_path = "/data/LLM_Mahjong/experiments/majsoul_xvfb_live/reward_shots/run_20261230_134826/04_qingyun_rewards.png"
+    if os.path.exists(stalled_path):
+        im_stalled = Image.open(stalled_path).convert("RGB")
+        assert rui.is_loading_screen(im_stalled) is True
+
+    run_dir = "/data/LLM_Mahjong/experiments/majsoul_xvfb_live/reward_shots/run_20261230_134826"
+    for name in ("00_lobby_before.png", "02_bounty.png", "03_starlight_tasks.png", "03b_starlight_claimed.png"):
+        p = os.path.join(run_dir, name)
+        if os.path.exists(p):
+            assert rui.is_loading_screen(Image.open(p).convert("RGB")) is False, name
+
+    probe_dir = "/tmp/reward_probe"
+    if os.path.isdir(probe_dir):
+        loading_names = {"00_lobby.png", "00_lobby_grid.png", "10_qingyun.png", "10_qingyun_grid.png", "11_mail.png", "11_mail_grid.png"}
+        for fname in sorted(os.listdir(probe_dir)):
+            if not fname.endswith(".png"):
+                continue
+            im = Image.open(os.path.join(probe_dir, fname)).convert("RGB")
+            expected = fname in loading_names
+            assert rui.is_loading_screen(im) is expected, f"{fname}: expected {expected}"
