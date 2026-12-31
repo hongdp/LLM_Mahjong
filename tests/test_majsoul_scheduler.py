@@ -352,3 +352,179 @@ def test_serve_bot_per_game_rotation(tmp_path, monkeypatch):
     st2.select_model_for_new_game()
     assert st2.name == "expA/m0.pt"
     assert json.loads(open(state_file).read())["next_index"] == 1
+
+
+def test_human_schedule_daily_plan_persistence_and_rollover(tmp_path):
+    from schedule_policy import effective_daily_game_cap, effective_window_bounds
+
+    path = str(tmp_path / "scheduler_state.json")
+    cfg = ScheduleConfig(
+        human_schedule=True,
+        active_start="09:30",
+        active_end="23:30",
+        start_jitter_max_min=120,
+        end_jitter_min=150,
+        daily_games_min=12,
+        daily_games_max=22,
+        light_day_prob=0.15,
+        light_day_games_min=6,
+        light_day_games_max=10,
+        max_daily_games=30,
+    )
+    rng = random.Random(12345)
+    light_count = 0
+    for day in range(200):
+        st = DailyState(date=f"2026-01-{(day % 28) + 1:02d}")
+        can_start_session(_dt(8, 0), st, cfg, rng=rng)
+        assert 0.0 <= st.daily_start_offset_min <= 120.0
+        assert 0.0 <= st.daily_end_offset_min <= 150.0
+        eff_start, eff_end = effective_window_bounds(_dt(12, 0), st, cfg)
+        assert eff_start >= _dt(9, 30) and eff_start <= _dt(11, 30)
+        assert eff_end >= _dt(21, 0) and eff_end <= _dt(23, 30)
+        if st.is_light_day:
+            light_count += 1
+            assert 6 <= effective_daily_game_cap(st, cfg) <= 10
+        else:
+            assert 12 <= effective_daily_game_cap(st, cfg) <= 22
+    assert 15 <= light_count <= 50
+
+    # Atomic persistence & midnight reset
+    st_p = DailyState.load(path, _dt(8, 0, day=27))
+    can_start_session(_dt(8, 0, day=27), st_p, cfg, rng=random.Random(9), state_path=path)
+    saved = (
+        st_p.daily_start_offset_min,
+        st_p.daily_end_offset_min,
+        st_p.daily_game_budget,
+        st_p.is_light_day,
+    )
+    reloaded = DailyState.load(path, _dt(10, 0, day=27))
+    assert (
+        reloaded.daily_start_offset_min,
+        reloaded.daily_end_offset_min,
+        reloaded.daily_game_budget,
+        reloaded.is_light_day,
+    ) == saved
+    next_day = DailyState.load(path, _dt(8, 0, day=28))
+    assert next_day.daily_start_offset_min is None
+    assert next_day.daily_end_offset_min is None
+    assert next_day.daily_game_budget is None
+    assert next_day.is_light_day is False
+
+
+def test_human_schedule_weighted_sessions_and_cooldowns():
+    from collections import Counter
+    from schedule_policy import is_meal_window, sample_inter_game_pause_sec
+
+    cfg = ScheduleConfig(
+        human_schedule=True,
+        min_session_games=1,
+        max_session_games=4,
+        session_game_weights=(0.10, 0.30, 0.30, 0.30),
+        cooldown_short_min=40.0,
+        cooldown_short_max=115.0,
+        cooldown_long_min=120.0,
+        cooldown_long_max=240.0,
+        long_break_prob=0.30,
+        meal_long_break_prob=0.60,
+        inter_game_pause_min_sec=20.0,
+        inter_game_pause_max_sec=180.0,
+        max_daily_games=30,
+    )
+    rng = random.Random(2026)
+    st = DailyState(date="2026-12-30", daily_game_budget=25)
+    counts = Counter(plan_next_session(st, cfg, rng=rng)[0] for _ in range(1000))
+    assert set(counts.keys()) == {1, 2, 3, 4}
+    assert 60 <= counts[1] <= 150
+    for k in (2, 3, 4):
+        assert 230 <= counts[k] <= 370
+
+    # Meal window detection
+    assert is_meal_window(_dt(12, 0)) is True
+    assert is_meal_window(_dt(18, 30)) is True
+    assert is_meal_window(_dt(15, 0)) is False
+    assert is_meal_window(_dt(21, 0)) is False
+
+    # Cooldown distribution: no exact-60.0 clamping, elevated long breaks during meals
+    non_meal_cds = []
+    non_meal_long = 0
+    meal_long = 0
+    for i in range(400):
+        st_nm = DailyState(date="2026-12-30")
+        cd_nm = record_session_end(_dt(15, 0).timestamp(), 1800, 2, st_nm, cfg, rng=rng) / 60.0
+        non_meal_cds.append(cd_nm)
+        if st_nm.sessions[-1]["break_type"] == "long":
+            non_meal_long += 1
+            assert 120.0 <= cd_nm <= 240.0
+        else:
+            assert 40.0 <= cd_nm <= 115.0
+
+        st_m = DailyState(date="2026-12-30")
+        cd_m = record_session_end(_dt(12, 15).timestamp(), 1800, 2, st_m, cfg, rng=rng) / 60.0
+        if st_m.sessions[-1]["break_type"] == "long":
+            meal_long += 1
+            assert 120.0 <= cd_m <= 240.0
+        else:
+            assert 40.0 <= cd_m <= 115.0
+
+    assert sum(1 for x in non_meal_cds if abs(x - 60.0) < 0.05) <= 5
+    assert 0.20 <= non_meal_long / 400.0 <= 0.40
+    assert 0.50 <= meal_long / 400.0 <= 0.70
+    assert meal_long > non_meal_long + 60
+
+    # Inter-game pause distribution
+    cfg_off = ScheduleConfig()
+    assert sample_inter_game_pause_sec(cfg_off, rng=rng) == 0.0
+    pauses = [sample_inter_game_pause_sec(cfg, rng=rng) for _ in range(500)]
+    assert all(20.0 <= p <= 180.0 for p in pauses)
+    short_frac = sum(1 for p in pauses if p <= 65.0) / len(pauses)
+    assert 0.72 <= short_frac <= 0.88
+
+
+def test_xvfb_runner_human_schedule_cli_flags(monkeypatch):
+    import xvfb_runner
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "xvfb_runner.py",
+            "--mode", "run",
+            "--human-schedule",
+            "--active-start", "09:30",
+            "--active-end", "23:30",
+            "--start-jitter-max-min", "120",
+            "--end-jitter-min", "150",
+            "--daily-games-min", "12",
+            "--daily-games-max", "22",
+            "--light-day-prob", "0.15",
+            "--light-day-games-min", "6",
+            "--light-day-games-max", "10",
+            "--min-session-games", "1",
+            "--max-session-games", "4",
+            "--session-game-weights", "0.10,0.30,0.30,0.30",
+            "--cooldown-min", "40",
+            "--cooldown-short-min", "40",
+            "--cooldown-short-max", "115",
+            "--cooldown-long-min", "120",
+            "--cooldown-long-max", "240",
+            "--long-break-prob", "0.30",
+            "--meal-long-break-prob", "0.60",
+            "--inter-game-pause-min-sec", "20",
+            "--inter-game-pause-max-sec", "180",
+        ],
+    )
+    ns = xvfb_runner.parse_args()
+    assert ns.human_schedule is True
+    assert ns.start_jitter_max_min == 120
+    assert ns.end_jitter_min == 150
+    assert ns.daily_games_min == 12 and ns.daily_games_max == 22
+    assert ns.light_day_prob == 0.15
+    assert xvfb_runner.parse_session_game_weights(ns.session_game_weights) == (0.10, 0.30, 0.30, 0.30)
+    assert ns.cooldown_short_min == 40.0 and ns.cooldown_long_max == 240.0
+    assert ns.inter_game_pause_min_sec == 20.0 and ns.inter_game_pause_max_sec == 180.0
+
+    # Also confirm legacy CLI default keeps human_schedule False
+    monkeypatch.setattr(sys, "argv", ["xvfb_runner.py", "--mode", "run"])
+    ns_def = xvfb_runner.parse_args()
+    assert ns_def.human_schedule is False
+    assert ns_def.inter_game_pause_max_sec == 0.0

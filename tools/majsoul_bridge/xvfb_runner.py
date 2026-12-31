@@ -74,10 +74,79 @@ from schedule_policy import (  # noqa: E402
     DailyState,
     ScheduleConfig,
     can_start_session,
+    effective_daily_game_cap,
+    effective_window_bounds,
     plan_next_session,
     record_session_end,
+    sample_inter_game_pause_sec,
     should_stop_queuing,
 )
+
+
+def parse_session_game_weights(spec: str) -> tuple[float, ...]:
+    raw = (spec or "").strip()
+    if not raw:
+        return ()
+    weights = tuple(float(tok.strip()) for tok in raw.split(",") if tok.strip())
+    if any(w <= 0.0 for w in weights):
+        raise ValueError(f"session_game_weights must be positive, got {weights!r}")
+    return weights
+
+
+def _run_inter_game_pause(
+    bm,
+    exp_dir: str,
+    cfg: ScheduleConfig,
+    rng: random.Random,
+    session_start_ts: float,
+    session_games: int,
+    state: DailyState,
+    session_game_cap: int,
+    session_min_cap: float,
+) -> tuple[str, str]:
+    """Pause naturally in lobby between matches; returns ('ok'|'drain'|'exc'|'browser_exit', reason)."""
+    pause_sec = sample_inter_game_pause_sec(cfg, rng=rng)
+    if pause_sec <= 0.0:
+        return "ok", ""
+    bm.disable_autojoin()
+    log(f"Inter-game pause: returning to lobby then waiting {pause_sec:.1f}s...")
+    returned = _wait_for_lobby_after_session(bm, timeout_s=60.0)
+    if returned:
+        try:
+            from game.automation import UiState
+
+            if getattr(bm.automation, "ui_state", None) == UiState.GAME_ENDING:
+                bm.automation.ui_state = UiState.MAIN_MENU
+        except Exception as e:
+            log(f"Inter-game pause warning (ui_state sync skipped): {type(e).__name__}: {e}")
+    else:
+        log("Inter-game pause: lobby not confirmed within 60s; pausing anyway.")
+
+    deadline = time.time() + pause_sec
+    while time.time() < deadline:
+        if bm.main_thread_exception is not None:
+            write_attention(exp_dir, f"main_thread_exception: {bm.main_thread_exception}", bm)
+            return "exc", str(bm.main_thread_exception)
+        if not bm.browser.is_running():
+            write_attention(exp_dir, "browser exited unexpectedly", bm)
+            return "browser_exit", "browser_exit"
+        should_stop, why = should_stop_queuing(
+            datetime.now(),
+            session_start_ts,
+            session_games,
+            state,
+            cfg,
+            session_game_cap=session_game_cap,
+            session_min_cap=session_min_cap,
+        )
+        if should_stop:
+            log(f"Graceful drain triggered during inter-game pause ({why}); auto_join stays disabled.")
+            return "drain", why
+        time.sleep(min(2.0, max(0.2, deadline - time.time())))
+
+    bm.enable_autojoin()
+    log("Inter-game pause finished; auto_join re-enabled.")
+    return "ok", ""
 
 
 def _ckpt_model_name(ckpt: str) -> str:
@@ -1008,6 +1077,22 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         max_cooldown_min=args.max_cooldown_min,
         start_jitter_max_min=args.start_jitter_max_min,
         est_game_min=11.0 if args.game_mode == "4E" else 24.0,
+        human_schedule=args.human_schedule,
+        end_jitter_min=args.end_jitter_min,
+        daily_games_min=args.daily_games_min,
+        daily_games_max=args.daily_games_max,
+        light_day_prob=args.light_day_prob,
+        light_day_games_min=args.light_day_games_min,
+        light_day_games_max=args.light_day_games_max,
+        session_game_weights=parse_session_game_weights(args.session_game_weights),
+        cooldown_short_min=args.cooldown_short_min,
+        cooldown_short_max=args.cooldown_short_max,
+        cooldown_long_min=args.cooldown_long_min,
+        cooldown_long_max=args.cooldown_long_max,
+        long_break_prob=args.long_break_prob,
+        meal_long_break_prob=args.meal_long_break_prob,
+        inter_game_pause_min_sec=args.inter_game_pause_min_sec,
+        inter_game_pause_max_sec=args.inter_game_pause_max_sec,
     )
     rng = random.Random()
     configure_mc_env(args.mc_dir, args.chrome_exec)
@@ -1051,10 +1136,15 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         )
         if not allowed:
             if time.time() - last_wait_log >= 600.0:
+                eff_cap = effective_daily_game_cap(state, cfg)
+                win_info = ""
+                if cfg.human_schedule:
+                    es, ee = effective_window_bounds(now_dt, state, cfg)
+                    win_info = f", win={es.strftime('%H:%M')}-{ee.strftime('%H:%M')}, light={state.is_light_day}"
                 log(
                     f"Waiting ({reason}): {wait_sec/60:.1f} min | "
-                    f"today={state.daily_games}/{cfg.max_daily_games} games, "
-                    f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min"
+                    f"today={state.daily_games}/{eff_cap} games, "
+                    f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min{win_info}"
                 )
                 last_wait_log = time.time()
             time.sleep(min(60.0, max(5.0, wait_sec)))
@@ -1080,10 +1170,15 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
         bm = BotManager(st)
         svc.bm = bm
         bm.start()
+        eff_cap = effective_daily_game_cap(state, cfg)
+        win_info = ""
+        if cfg.human_schedule:
+            es, ee = effective_window_bounds(now_dt, state, cfg)
+            win_info = f", win={es.strftime('%H:%M')}-{ee.strftime('%H:%M')}, light={state.is_light_day}"
         log(
             f"Session STARTED | session_cap={session_game_cap} games / {session_min_cap:.0f} min | "
-            f"today={state.daily_games}/{cfg.max_daily_games} games, "
-            f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min"
+            f"today={state.daily_games}/{eff_cap} games, "
+            f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min{win_info}"
         )
 
         while True:
@@ -1149,13 +1244,53 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
                 return 5
 
             in_game = bm.is_in_game()
-            if was_in_game and not in_game:
+            match_just_ended = was_in_game and not in_game
+            if match_just_ended:
                 transition_games += 1
                 log(f"Match ended (session_transitions={transition_games})")
             was_in_game = in_game
 
             json_delta = max(0, count_game_jsons(args.exp_dir) - start_json_count)
             session_games = max(transition_games, json_delta)
+
+            if match_just_ended and not draining:
+                should_stop, why = should_stop_queuing(
+                    now_dt,
+                    session_start_ts,
+                    session_games,
+                    state,
+                    cfg,
+                    session_game_cap=session_game_cap,
+                    session_min_cap=session_min_cap,
+                )
+                if should_stop:
+                    draining = True
+                    drain_start_ts = now_ts
+                    stop_reason = why
+                    bm.disable_autojoin()
+                    log(f"Graceful drain triggered ({why}); auto_join disabled, in_game={in_game}")
+                    break
+                if cfg.inter_game_pause_max_sec > 0.0:
+                    p_status, p_reason = _run_inter_game_pause(
+                        bm,
+                        args.exp_dir,
+                        cfg,
+                        rng,
+                        session_start_ts,
+                        session_games,
+                        state,
+                        session_game_cap,
+                        session_min_cap,
+                    )
+                    if p_status == "exc":
+                        return 2
+                    if p_status == "browser_exit":
+                        return 5
+                    if p_status == "drain":
+                        draining = True
+                        drain_start_ts = time.time()
+                        stop_reason = p_reason
+                        break
 
             if in_game and (now_ts - last_health_poll_ts) >= 10.0:
                 last_health_poll_ts = now_ts
@@ -1257,10 +1392,14 @@ def run_schedule_mode(args: argparse.Namespace, svc: ManagedServices) -> int:
             state_path=state_path,
             stop_reason=stop_reason,
         )
+        eff_cap_end = effective_daily_game_cap(state, cfg)
+        btype_info = ""
+        if cfg.human_schedule and state.sessions and state.sessions[-1].get("break_type"):
+            btype_info = f" ({state.sessions[-1]['break_type']})"
         log(
             f"Session ENDED ({stop_reason}): {session_sec/60:.1f} min, {session_games} games | "
             f"model={_ckpt_model_name(active_ckpt)} | "
-            f"cooldown={cd_sec/60:.1f} min | today={state.daily_games}/{cfg.max_daily_games} games, "
+            f"cooldown={cd_sec/60:.1f} min{btype_info} | today={state.daily_games}/{eff_cap_end} games, "
             f"{state.daily_active_sec/60:.1f}/{cfg.max_daily_min} min"
         )
         if mq is not None and session_games >= 1:
@@ -1311,6 +1450,22 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-session-games", type=int, default=4)
     p.add_argument("--max-session-games", type=int, default=7)
     p.add_argument("--start-jitter-max-min", type=int, default=30)
+    p.add_argument("--human-schedule", action="store_true", help="Enable randomized human-like daily plan, session sizes, skewed breaks, and inter-game pauses")
+    p.add_argument("--end-jitter-min", type=int, default=0, help="Daily random early-stop jitter (0..N min before active-end)")
+    p.add_argument("--daily-games-min", type=int, default=0, help="Daily randomized game budget lower bound (>0 enables)")
+    p.add_argument("--daily-games-max", type=int, default=0, help="Daily randomized game budget upper bound")
+    p.add_argument("--light-day-prob", type=float, default=0.0, help="Probability of a lighter daily game budget")
+    p.add_argument("--light-day-games-min", type=int, default=6)
+    p.add_argument("--light-day-games-max", type=int, default=10)
+    p.add_argument("--session-game-weights", default="", help="Comma-separated weights for [min_session_games..max_session_games]")
+    p.add_argument("--cooldown-short-min", type=float, default=40.0)
+    p.add_argument("--cooldown-short-max", type=float, default=115.0)
+    p.add_argument("--cooldown-long-min", type=float, default=120.0)
+    p.add_argument("--cooldown-long-max", type=float, default=240.0)
+    p.add_argument("--long-break-prob", type=float, default=0.30)
+    p.add_argument("--meal-long-break-prob", type=float, default=0.60)
+    p.add_argument("--inter-game-pause-min-sec", type=float, default=0.0)
+    p.add_argument("--inter-game-pause-max-sec", type=float, default=0.0)
     p.add_argument("--max-daily-min", type=int, default=480)
     p.add_argument("--max-daily-games", type=int, default=30)
     p.add_argument("--active-start", default="09:30")
