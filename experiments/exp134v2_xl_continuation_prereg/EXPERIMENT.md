@@ -1,6 +1,6 @@
 # exp134v2：XL（11.4M）从 64M 续训至 192M（BF16 `async_rollout` + `grad_accum=2`）
 
-- **Date**: 2026-12-31 PST  **Status**: launching（准备发射 Secure RTX 4090 `$0.89/h`；余额 `$227.34`）
+- **Date**: 2026-12-31 PST  **Status**: running（pod `vvjdm72kd1cgj5`, Secure RTX 4090 `EUR-IS-2`, `$0.89/h`, `81.27.69.180:44029`, `stopAt 2027-01-07T22:36:14Z`；稳态 `~285–290 g/s`、`9.97/24.56 GiB` 显存，预计 **`~125h ≈ $111`**）
 - **Git**: worktree `claude/rl-model-defense-learning-8fb5c0`（`git archive HEAD` 投递，**不 `git push`**）
 - **Env**: RunPod **Secure RTX 4090 24GB**（`$0.89/h`, `minVcpuCountPerGpu=8`, `minRamPerGpu=31`）；仅 `22/tcp`，pod 上零凭据；`stopAt` `+165h ≈ $147`
 - **Approval**: 用户 2026-12-31 批准重发 `exp134`（已充值 `$200`，余额 `$227.34`）
@@ -42,6 +42,10 @@
 
 ## Progress
 - [2026-12-31 17:36 PST] 完成本机 RTX 4080 2-iter 冒烟（`SMOKE_RC=0`, `update_s=10.1s`, `lr overridden to 3e-05`），预注册与 `exp134v2_ops/` 准备完成，待开 pod 发射。
+- [2026-12-31 17:42 PST] **正式发射（`exp134v2-xl-4090`, pod `vvjdm72kd1cgj5`, Secure RTX 4090, `EUR-IS-2`, `$0.89/h`, `81.27.69.180:44029`, `10.2` cgroup vCPU, `476 GiB` 可用内存, `stopAt 2027-01-07T22:36:14Z`）**：
+  - `start_64m_xl.pt` MD5 校验通过（`456ead5796e8d1ea3069dfc4e38701b9`）；`pod_boot.sh` 通过（`engine_fingerprint=4ad20b5d55325e74`, `torch 2.8.0+cu128`, `BF16_GATE rc=0 max_trunk_diff=0.03202 max_dV=0.00781`, `FP8_GATE=PASS`, `BOOTSTRAP_DONE`）。
+  - 稳态指标（`iter 31254–31255`, `games=64,010,240`, `cpu_threads=11`, `lr overridden to 3e-05`）：`iter_s=7.06–7.25s`（**`~282–290 g/s`**，`rollout_s=0.0, update_s=6.8s, pack_s=0.35–0.39s`），VRAM **`9,966 / 24,564 MiB`**（`350.9 W`），`kl=0.0030–0.0031`，`H=0.925–0.967`，`EV=+0.126–0.134`，`vloss=21.4–21.7`。预计总墙钟 **`~125h ≈ $111`**（远低于 `stopAt` `165h`）。
+  - TB 三件套就绪：`_tb_qlearning/exp134v2_XL_64-192M_LIVE`（`:6006 /data/runs` 已确认可见）；`pull_loop_exp134v2.sh`（PID `1974759`）首个 `ok done=0/1` 心跳已落盘；`eval_loop_exp134v2.sh`（PID `1974760`）已挂起等待里程碑；每小时巡检 cron `task-5403`（`MaxIterations: 160`）已挂载。
 
 ## Artifacts
 | Path | Description |
