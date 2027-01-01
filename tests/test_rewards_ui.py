@@ -109,6 +109,7 @@ class _StateMachine:
         starlight_lobby_red: bool = False,
         starlight_gold: bool = False,
         qingyun_gold: bool = False,
+        mail_rows: list[dict[str, bool]] | None = None,
         shop_on_screen: str = "",
     ):
         self.screen = "lobby"
@@ -118,6 +119,8 @@ class _StateMachine:
         self.starlight_lobby_red = starlight_lobby_red
         self.starlight_gold = starlight_gold
         self.qingyun_gold = qingyun_gold
+        self.mail_rows = [dict(r) for r in (mail_rows or [])]
+        self.mail_selected = 0
         self.shop_on_screen = shop_on_screen
         self.events: list[tuple[str, int, int]] = []
 
@@ -133,6 +136,9 @@ class _StateMachine:
                 self.screen = "starlight"
             elif _near(rui.LOBBY_QINGYUN_BTN):
                 self.screen = "qingyun"
+            elif _near(rui.LOBBY_MAIL_BTN):
+                self.screen = "mail"
+                self.mail_selected = 0
         elif self.screen == "event":
             if _near(rui.EVENT_CHARM_TAB_BTN):
                 self.screen = "charm"
@@ -189,6 +195,26 @@ class _StateMachine:
         elif self.screen == "qingyun_overlay":
             if _near(rui.REWARD_DISMISS_POS):
                 self.screen = "qingyun_rewards"
+        elif self.screen == "mail":
+            if _near(rui.MAIL_CLOSE_BTN):
+                self.screen = "lobby"
+            elif _near(rui.MAIL_CLAIM_BTN):
+                if 0 <= self.mail_selected < len(self.mail_rows):
+                    row = self.mail_rows[self.mail_selected]
+                    if row.get("gold"):
+                        row["gold"] = False
+                        row["red"] = False
+                        self.screen = "mail_overlay"
+            else:
+                for idx, pt in enumerate(rui.MAIL_ROW_BTNS):
+                    if _near(pt, tol=16) and idx < len(self.mail_rows):
+                        self.mail_selected = idx
+                        if not self.mail_rows[idx].get("gold"):
+                            self.mail_rows[idx]["red"] = False
+                        break
+        elif self.screen == "mail_overlay":
+            if _near(rui.REWARD_DISMISS_POS):
+                self.screen = "mail"
 
     def current_image(self) -> Image.Image:
         im = _new_canvas()
@@ -198,6 +224,8 @@ class _StateMachine:
             _paint_lobby(im)
             if self.starlight_lobby_red:
                 _fill_box(im, rui.LOBBY_STARLIGHT_RED_BOX, (230, 35, 35))
+            if any(r.get("red") for r in self.mail_rows):
+                _fill_box(im, rui.LOBBY_MAIL_RED_BOX, (230, 35, 35))
             return im
         if self.screen == "event":
             if self.event_charm_red:
@@ -230,6 +258,19 @@ class _StateMachine:
             color = (219, 177, 96) if self.qingyun_gold else (199, 183, 170)
             _fill_box(im, rui.QINGYUN_CLAIM_ALL_BOX, color)
             return im
+        if self.screen in ("mail", "mail_overlay"):
+            _fill_box(im, rui.MAIL_HEADER_NAVY_BOX, (25, 40, 80))
+            _fill_box(im, rui.MAIL_BODY_NAVY_BOX, (25, 40, 80))
+            for idx, (_rx, ry) in enumerate(rui.MAIL_ROW_BTNS):
+                if idx < len(self.mail_rows) and self.mail_rows[idx].get("red"):
+                    _fill_box(im, rui.mail_row_red_box(ry), (230, 35, 35))
+            sel_gold = (
+                0 <= self.mail_selected < len(self.mail_rows)
+                and bool(self.mail_rows[self.mail_selected].get("gold"))
+            )
+            btn_color = (235, 195, 105) if sel_gold else (64, 105, 175)
+            _fill_box(im, rui.MAIL_CLAIM_BOX, btn_color)
+            return im
         return im
 
 
@@ -251,10 +292,16 @@ def test_assert_safe_reward_click_accepts_calibrated_and_rejects_forbidden():
         rui.QINGYUN_CLAIM_ALL_BTN,
         rui.QINGYUN_MODAL_CLOSE_BTN,
         rui.QINGYUN_BACK_BTN,
+        rui.LOBBY_MAIL_BTN,
+        rui.MAIL_CLAIM_BTN,
+        rui.MAIL_CLOSE_BTN,
+        *rui.MAIL_ROW_BTNS,
         rui.REWARD_DISMISS_POS,
     ]
     for x, y in safe_pts:
-        rui.assert_safe_reward_click(x, y)
+        for dx in (-4, 0, 4):
+            for dy in (-4, 0, 4):
+                rui.assert_safe_reward_click(x + dx, y + dy)
 
     for bad in [
         (1110, 665),  # 商店
@@ -337,21 +384,26 @@ def test_run_rewards_ui_pass_full_claims_and_qingyun_gating(tmp_path, monkeypatc
         starlight_lobby_red=True,
         starlight_gold=True,
         qingyun_gold=True,
+        mail_rows=[
+            {"red": True, "gold": True},
+            {"red": True, "gold": True},
+            {"red": True, "gold": False},
+        ],
     )
     bm = _FakeBM(sm)
     now1 = datetime(2026, 12, 29, 22, 0, tzinfo=timezone.utc)
     cfg = rui.RewardsConfig(settle_sec=0.0, qingyun_load_timeout_sec=7.0, lobby_return_timeout_sec=2.0)
     res1 = rui.run_rewards_ui_pass(bm, str(tmp_path), cfg, now_utc=now1)
     assert res1["ok"] is True
-    assert res1["claims"] == {"charm": 1, "bounty": 2, "starlight": 1, "qingyun": 1}
-    assert res1["total_claimed"] == 5
+    assert res1["claims"] == {"charm": 1, "bounty": 2, "starlight": 1, "qingyun": 1, "mail": 2}
+    assert res1["total_claimed"] == 7
 
     # Verify (640, 360) dismiss clicks occurred and zero forbidden clicks were made
     assert any(abs(x - 640) <= 6 and abs(y - 360) <= 6 for x, y in bm.browser.clicks)
     for x, y in bm.browser.clicks:
         rui.assert_safe_reward_click(x, y)
 
-    # Second run on same reset day must skip both starlight (no red dot) and qingyun (already checked)
+    # Second run on same reset day must skip starlight, qingyun, and mail (no red dots)
     bm2 = _FakeBM(sm)
     sm.bounty_gold_passes = 0
     sm.event_charm_red = False
@@ -359,14 +411,87 @@ def test_run_rewards_ui_pass_full_claims_and_qingyun_gating(tmp_path, monkeypatc
     res2 = rui.run_rewards_ui_pass(bm2, str(tmp_path), cfg, now_utc=now1)
     assert res2["ok"] is True
     assert res2["total_claimed"] == 0
-    assert not any(scr in ("qingyun", "starlight") for scr, _x, _y in sm.events[len(bm.browser.clicks):])
+    assert not any(
+        scr in ("qingyun", "starlight", "mail") for scr, _x, _y in sm.events[len(bm.browser.clicks):]
+    )
 
     # State & JSONL persisted cleanly
     st = rui.RewardsState.load(str(tmp_path / "rewards_state.json"))
     assert st.qingyun_last_checked_reset_day == "2026-12-30"
-    assert st.total_claims == 5
+    assert st.total_claims == 7
     lines = [json.loads(l) for l in (tmp_path / "rewards_records.jsonl").read_text().splitlines()]
-    assert len(lines) == 2 and lines[0]["total_claimed"] == 5 and lines[1]["total_claimed"] == 0
+    assert len(lines) == 2 and lines[0]["total_claimed"] == 7 and lines[1]["total_claimed"] == 0
+
+
+def test_mail_pass_text_only_and_shop_abort(tmp_path, monkeypatch):
+    monkeypatch.setattr(rui.time, "sleep", lambda _s: None)
+    cfg = rui.RewardsConfig(
+        check_event=False,
+        check_starlight=False,
+        check_qingyun_daily=False,
+        check_mail=True,
+        settle_sec=0.0,
+        lobby_return_timeout_sec=2.0,
+    )
+
+    # Unread text-only mail: blue 刪除 button must NEVER be clicked
+    sm_text = _StateMachine(mail_rows=[{"red": True, "gold": False}])
+    bm_text = _FakeBM(sm_text)
+    res_text = rui.run_rewards_ui_pass(bm_text, str(tmp_path), cfg)
+    assert res_text["ok"] is True
+    assert res_text["claims"]["mail"] == 0
+    assert res_text["total_claimed"] == 0
+    assert not any(
+        abs(x - rui.MAIL_CLAIM_BTN[0]) <= 10 and abs(y - rui.MAIL_CLAIM_BTN[1]) <= 10
+        for x, y in bm_text.browser.clicks
+    )
+
+    # Shop screen inside Mail -> immediate hard abort
+    sm_shop = _StateMachine(mail_rows=[{"red": True, "gold": True}], shop_on_screen="mail")
+    bm_shop = _FakeBM(sm_shop)
+    res_shop = rui.run_rewards_ui_pass(bm_shop, str(tmp_path), cfg)
+    assert res_shop["ok"] is False and res_shop["reason"] == "shop_detected"
+    assert res_shop["claims"]["mail"] == 0
+
+
+def test_live_mail_fixtures_if_present():
+    mail_dir = "/data/LLM_Mahjong/experiments/majsoul_xvfb_live/reward_shots/manual_mail_20261231"
+    if not os.path.isdir(mail_dir):
+        pytest.skip("live mail calibration screenshots not present")
+
+    def _open(path: str) -> Image.Image:
+        return Image.open(path).convert("RGB")
+
+    im_before = _open(os.path.join(mail_dir, "00_lobby_before.png"))
+    im_after = _open(os.path.join(mail_dir, "04_lobby_after.png"))
+    im_open = _open(os.path.join(mail_dir, "01_mail_open.png"))
+    im_post = _open(os.path.join(mail_dir, "03_mail_after.png"))
+
+    assert rui.is_rewards_lobby(im_before) is True
+    assert rui.has_red_dot(im_before, rui.LOBBY_MAIL_RED_BOX) is True
+    assert rui.is_mail_panel(im_before) is False
+
+    assert rui.is_rewards_lobby(im_after) is True
+    assert rui.has_red_dot(im_after, rui.LOBBY_MAIL_RED_BOX) is False
+    assert rui.is_mail_panel(im_after) is False
+
+    assert rui.is_mail_panel(im_open) is True
+    assert rui.is_rewards_lobby(im_open) is False
+    assert rui.has_red_dot(im_open, rui.mail_row_red_box(168)) is True
+    assert rui.has_red_dot(im_open, rui.mail_row_red_box(256)) is False
+    assert rui.is_gold_claim_btn(im_open, rui.MAIL_CLAIM_BOX, check_jade=True) is True
+
+    assert rui.is_mail_panel(im_post) is True
+    assert rui.has_red_dot(im_post, rui.mail_row_red_box(168)) is False
+    assert rui.is_gold_claim_btn(im_post, rui.MAIL_CLAIM_BOX, check_jade=True) is False
+
+    probe_dir = "/tmp/reward_probe"
+    if os.path.isdir(probe_dir):
+        for fname in sorted(os.listdir(probe_dir)):
+            if not fname.endswith(".png") or fname.endswith("_grid.png"):
+                continue
+            im = _open(os.path.join(probe_dir, fname))
+            assert rui.is_mail_panel(im) is False, f"{fname} falsely matched is_mail_panel"
 
 
 def test_live_reward_probe_fixtures_if_present():

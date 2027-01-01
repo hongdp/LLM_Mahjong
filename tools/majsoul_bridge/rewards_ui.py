@@ -86,12 +86,35 @@ QINGYUN_CLAIM_ALL_BOX: tuple[int, int, int, int] = (875, 604, 995, 640)
 QINGYUN_MODAL_CLOSE_BTN: tuple[int, int] = (1096, 86)
 QINGYUN_BACK_BTN: tuple[int, int] = (45, 50)
 
+# 郵件 (Mail free gift claiming; per-mail gold 領取, never blue 刪除)
+LOBBY_MAIL_BTN: tuple[int, int] = (985, 56)
+LOBBY_MAIL_RED_BOX: tuple[int, int, int, int] = (943, 61, 971, 89)
+MAIL_HEADER_NAVY_BOX: tuple[int, int, int, int] = (450, 50, 830, 100)
+MAIL_BODY_NAVY_BOX: tuple[int, int, int, int] = (450, 115, 1050, 175)
+# Gold 領取 spans (674, 579, 873, 632); y=616 keeps >=7px margin below charm_buy_btn (y<=605)
+# even under _ui_click's +/-4px jitter, and >=12px above the button bottom.
+MAIL_CLAIM_BTN: tuple[int, int] = (774, 616)
+MAIL_CLAIM_BOX: tuple[int, int, int, int] = (680, 580, 868, 628)
+MAIL_CLOSE_BTN: tuple[int, int] = (1176, 126)
+MAIL_ROW_BTNS: tuple[tuple[int, int], ...] = (
+    (270, 168),
+    (270, 256),
+    (270, 344),
+    (270, 432),
+    (270, 520),
+    (270, 608),
+)
+
 # Overlay dismiss spot (verified live: clears 獲得獎勵 modal click-blocker)
 REWARD_DISMISS_POS: tuple[int, int] = (640, 360)
 
 
 def bounty_row_box(row_y: int) -> tuple[int, int, int, int]:
     return (945, int(row_y) - 22, 1085, int(row_y) + 22)
+
+
+def mail_row_red_box(row_y: int) -> tuple[int, int, int, int]:
+    return (366, int(row_y) - 38, 392, int(row_y) - 16)
 
 
 def assert_safe_reward_click(ref_x: int, ref_y: int) -> None:
@@ -252,6 +275,18 @@ def is_charm_panel(im) -> bool:
     return box_color_ratios(im, CHARM_PRICE_RIBBON_BOX)["ribbon_red"] >= 0.15
 
 
+def is_mail_panel(im) -> bool:
+    """Calibrated detector for the 郵件 modal."""
+    if im is None or is_shop_screen(im) or is_rewards_lobby(im):
+        return False
+    if is_bounty_panel(im) or is_charm_panel(im):
+        return False
+    return (
+        box_color_ratios(im, MAIL_HEADER_NAVY_BOX)["navy"] >= 0.72
+        and box_color_ratios(im, MAIL_BODY_NAVY_BOX)["navy"] >= 0.70
+    )
+
+
 def _frame_diff_mean(im_a, im_b) -> float:
     if im_a is None or im_b is None or im_a.size != im_b.size:
         return 255.0
@@ -286,10 +321,12 @@ class RewardsConfig:
     check_event: bool = True
     check_starlight: bool = True
     check_qingyun_daily: bool = True
+    check_mail: bool = True
     settle_sec: float = 1.5
     qingyun_load_timeout_sec: float = 45.0
     lobby_return_timeout_sec: float = 12.0
     max_bounty_claims: int = 6
+    max_mail_claims: int = 6
 
 
 @dataclass
@@ -417,7 +454,7 @@ def run_rewards_ui_pass(
     state = RewardsState.load(state_path)
     reset_day = majsoul_reset_day(now_utc)
     shots_dir = os.path.join(exp_dir, "reward_shots", f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
-    claims = {"charm": 0, "bounty": 0, "starlight": 0, "qingyun": 0}
+    claims = {"charm": 0, "bounty": 0, "starlight": 0, "qingyun": 0, "mail": 0}
 
     png0, _ = _capture_step(bm, shots_dir, "00_lobby_before")
     im0 = _load_rgb(png0)
@@ -576,6 +613,78 @@ def run_rewards_ui_pass(
                 return _finish_run(exp_dir, state_path, state, claims, "lobby_return_failed_qingyun", False, shots_dir)
         else:
             log_fn("Rewards pass: 青雲之志 did not finish loading in time; skipping without marking reset day.")
+
+    # Pass 4: 郵件 (red-dot gated; click only gold 領取, never blue 刪除)
+    if cfg.check_mail and is_rewards_lobby(im_lobby) and has_red_dot(im_lobby, LOBBY_MAIL_RED_BOX):
+        cres = _safe_click(bm, *LOBBY_MAIL_BTN)
+        if not cres.get("ok"):
+            log_fn(f"Rewards pass: failed clicking 郵件: {cres}")
+            return _finish_run(exp_dir, state_path, state, claims, "mail_click_failed", False, shots_dir)
+        time.sleep(cfg.settle_sec)
+        png_m, _ = _capture_step(bm, shots_dir, "05_mail_open")
+        im_m = _load_rgb(png_m)
+        if is_shop_screen(im_m):
+            log_fn("Rewards pass HARD ABORT: Shop screen detected after opening 郵件.")
+            return _finish_run(exp_dir, state_path, state, claims, "shop_detected", False, shots_dir)
+        if is_mail_panel(im_m):
+            if claims["mail"] < cfg.max_mail_claims and is_gold_claim_btn(im_m, MAIL_CLAIM_BOX, check_jade=True):
+                _safe_click(bm, *MAIL_CLAIM_BTN)
+                time.sleep(cfg.settle_sec)
+                k = claims["mail"] + 1
+                _capture_step(bm, shots_dir, f"05b_mail_claim_{k}")
+                _safe_click(bm, *REWARD_DISMISS_POS)
+                time.sleep(1.0)
+                claims["mail"] = k
+                log_fn(f"Rewards pass: claimed 郵件 #{k}.")
+                im_m = _grab_rgb(bm)
+                if is_shop_screen(im_m):
+                    log_fn("Rewards pass HARD ABORT: Shop detected after mail claim.")
+                    return _finish_run(exp_dir, state_path, state, claims, "shop_detected", False, shots_dir)
+
+            visited_rows: set[int] = set()
+            for _step_idx in range(len(MAIL_ROW_BTNS) + cfg.max_mail_claims):
+                if claims["mail"] >= cfg.max_mail_claims or not is_mail_panel(im_m):
+                    break
+                target_row: tuple[int, int, int] | None = None
+                for idx, (rx, ry) in enumerate(MAIL_ROW_BTNS):
+                    if idx not in visited_rows and has_red_dot(im_m, mail_row_red_box(ry)):
+                        target_row = (idx, rx, ry)
+                        break
+                if target_row is None:
+                    break
+                idx, rx, ry = target_row
+                _safe_click(bm, rx, ry)
+                time.sleep(0.8)
+                im_m = _grab_rgb(bm)
+                if is_shop_screen(im_m):
+                    log_fn("Rewards pass HARD ABORT: Shop detected after selecting mail row.")
+                    return _finish_run(exp_dir, state_path, state, claims, "shop_detected", False, shots_dir)
+                if not is_mail_panel(im_m):
+                    break
+                if is_gold_claim_btn(im_m, MAIL_CLAIM_BOX, check_jade=True):
+                    _safe_click(bm, *MAIL_CLAIM_BTN)
+                    time.sleep(cfg.settle_sec)
+                    k = claims["mail"] + 1
+                    _capture_step(bm, shots_dir, f"05b_mail_claim_{k}")
+                    _safe_click(bm, *REWARD_DISMISS_POS)
+                    time.sleep(1.0)
+                    claims["mail"] = k
+                    log_fn(f"Rewards pass: claimed 郵件 #{k} (row {idx}).")
+                    im_m = _grab_rgb(bm)
+                    if is_shop_screen(im_m):
+                        log_fn("Rewards pass HARD ABORT: Shop detected after mail claim.")
+                        return _finish_run(exp_dir, state_path, state, claims, "shop_detected", False, shots_dir)
+                else:
+                    visited_rows.add(idx)
+
+        _safe_click(bm, *MAIL_CLOSE_BTN)
+        on_lobby, im_lobby = _wait_for_lobby(bm, cfg.lobby_return_timeout_sec)
+        if is_shop_screen(im_lobby):
+            log_fn("Rewards pass HARD ABORT: Shop detected after closing 郵件.")
+            return _finish_run(exp_dir, state_path, state, claims, "shop_detected", False, shots_dir)
+        if not on_lobby:
+            log_fn("Rewards pass: failed returning to lobby after 郵件; stopping safely.")
+            return _finish_run(exp_dir, state_path, state, claims, "lobby_return_failed_mail", False, shots_dir)
 
     _capture_step(bm, shots_dir, "99_lobby_after")
     return _finish_run(exp_dir, state_path, state, claims, "ok", True, shots_dir)
