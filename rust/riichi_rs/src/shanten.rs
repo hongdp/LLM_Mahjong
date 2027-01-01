@@ -349,23 +349,326 @@ pub fn wait_candidates(tiles: &[Tile]) -> Vec<u8> {
     (0..34u8).filter(|&i| mask[i as usize]).collect()
 }
 
+/// Fast exact check for a winning (4 sets + 1 pair, 7 distinct pairs, or kokushi) 34-count hand.
+/// Equivalent to `shanten_counts(c) == Ok(AGARI)` without full backtracking over tatsu/isolated tiles.
+#[inline]
+pub fn is_agari_counts(c: &Counts) -> bool {
+    let mut n: i32 = 0;
+    for &x in c.iter() {
+        n += x as i32;
+    }
+    if n > 14 || n % 3 != 2 {
+        return false;
+    }
+    // Check chiitoitsu: 7 distinct pairs
+    if n == 14 {
+        let mut pairs = 0;
+        let mut ok_chii = true;
+        for &x in c.iter() {
+            if x == 2 {
+                pairs += 1;
+            } else if x != 0 {
+                ok_chii = false;
+                break;
+            }
+        }
+        if ok_chii && pairs == 7 {
+            return true;
+        }
+        // Check kokushi
+        let mut completed = 0;
+        let mut terminals = 0;
+        for &i in TERMINAL_HONOR.iter() {
+            if c[i] >= 2 {
+                completed += 1;
+            }
+            if c[i] != 0 {
+                terminals += 1;
+            }
+        }
+        if terminals == 13 && completed > 0 {
+            return true;
+        }
+    }
+    // Standard hand: honor counts must each be 0, 2, or 3 (with at most one pair).
+    let mut has_pair = false;
+    for i in 27..34 {
+        match c[i] {
+            0 | 3 => {}
+            2 => {
+                if has_pair {
+                    return false;
+                }
+                has_pair = true;
+            }
+            _ => return false,
+        }
+    }
+    // Each suited group must have sum % 3 == 0 (or 2 if it supplies the pair).
+    let mut suit_mod2 = 0;
+    let mut suit_pair = 3usize;
+    for s in 0..3 {
+        let mut sum = 0u8;
+        for r in 0..9 {
+            sum += c[s * 9 + r];
+        }
+        match sum % 3 {
+            0 => {}
+            2 => {
+                suit_mod2 += 1;
+                suit_pair = s;
+            }
+            _ => return false,
+        }
+    }
+    if has_pair {
+        if suit_mod2 != 0 {
+            return false;
+        }
+        for s in 0..3 {
+            if !can_split_sets(&c[s * 9..s * 9 + 9]) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if suit_mod2 != 1 {
+        return false;
+    }
+    for s in 0..3 {
+        if s == suit_pair {
+            let mut ok = false;
+            let mut buf = [0u8; 9];
+            buf.copy_from_slice(&c[s * 9..s * 9 + 9]);
+            for r in 0..9 {
+                if buf[r] >= 2 {
+                    buf[r] -= 2;
+                    if can_split_sets(&buf) {
+                        ok = true;
+                        break;
+                    }
+                    buf[r] += 2;
+                }
+            }
+            if !ok {
+                return false;
+            }
+        } else if !can_split_sets(&c[s * 9..s * 9 + 9]) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn can_split_sets(suit: &[u8]) -> bool {
+    let mut b = [0u8; 9];
+    b.copy_from_slice(suit);
+    for i in 0..9 {
+        let v = b[i];
+        if v == 0 {
+            continue;
+        }
+        let rem = v % 3;
+        if rem > 0 {
+            if i > 6 || b[i + 1] < rem || b[i + 2] < rem {
+                return false;
+            }
+            b[i + 1] -= rem;
+            b[i + 2] -= rem;
+        }
+    }
+    true
+}
+
+/// Pad a raw 34-count array for `num_melds` dummy triplets (zero heap allocation).
+#[inline]
+pub fn padded_counts_raw(c_raw: &Counts, num_melds: usize) -> Counts {
+    let mut c = *c_raw;
+    if num_melds == 0 {
+        return c;
+    }
+    let mut m = 0usize;
+    for i in (0..34).rev() {
+        if m >= num_melds {
+            break;
+        }
+        if c[i] == 0 {
+            c[i] = 3;
+            m += 1;
+        }
+    }
+    c
+}
+
+/// Fast exact check for `shanten_raw_counts(c_raw, n_tiles, num_melds) <= 0`.
+/// Skips `Regular::calculate` when >= 3 strictly isolated tiles guarantee regular shanten >= 1.
+#[inline]
+pub fn is_tenpai_or_better_raw(c_raw: &Counts, n_tiles: usize, num_melds: usize) -> bool {
+    let nm = if n_tiles > 14 { 0 } else { num_melds.min((14 - n_tiles) / 3) };
+    let c = padded_counts_raw(c_raw, nm);
+    if shanten_chiitoitsu(&c) <= 0 || shanten_kokushi(&c) <= 0 {
+        return true;
+    }
+    // Count strictly isolated singletons (cannot form any pair, set, or tatsu).
+    let mut iso = 0u8;
+    for i in 27..34 {
+        if c[i] == 1 {
+            iso += 1;
+        }
+    }
+    for s in 0..3 {
+        let base = s * 9;
+        for r in 0..9 {
+            if c[base + r] == 1 {
+                let near = (r >= 2 && c[base + r - 2] > 0)
+                    || (r >= 1 && c[base + r - 1] > 0)
+                    || (r + 1 < 9 && c[base + r + 1] > 0)
+                    || (r + 2 < 9 && c[base + r + 2] > 0);
+                if !near {
+                    iso += 1;
+                }
+            }
+        }
+    }
+    if iso >= 3 {
+        return false;
+    }
+    Regular::calculate(&c).map_or(false, |r| r <= 0)
+}
+
+/// Shanten from raw 34-counts and tile count (clamping meld padding just like `shanten_hand`).
+#[inline]
+pub fn shanten_raw_counts(c_raw: &Counts, n_tiles: usize, num_melds: usize) -> i32 {
+    let nm = if n_tiles > 14 { 0 } else { num_melds.min((14 - n_tiles) / 3) };
+    let c = padded_counts_raw(c_raw, nm);
+    shanten_counts(&c).unwrap_or(8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tenpai_shortcut_edge_cases() {
+        // 2 isolated honors + 4 complete sets = tanki tenpai (shanten 0)
+        let h_tenpai: Vec<Tile> = ["1z", "2z", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "1p", "2p", "3p"]
+            .iter().map(|s| parse(s).unwrap()).collect();
+        let c1 = counts_of(&h_tenpai);
+        assert!(is_tenpai_or_better_raw(&c1, h_tenpai.len(), 0));
+        assert_eq!(shanten_raw_counts(&c1, h_tenpai.len(), 0), 0);
+
+        // 3 isolated honors + 3 sets + 1 pair = 1-shanten (must return false)
+        let h_1sh: Vec<Tile> = ["1z", "2z", "3z", "1m", "2m", "3m", "4m", "5m", "6m", "7m", "8m", "9m", "1p", "1p"]
+            .iter().map(|s| parse(s).unwrap()).collect();
+        let c2 = counts_of(&h_1sh);
+        assert!(!is_tenpai_or_better_raw(&c2, h_1sh.len(), 0));
+        assert_eq!(shanten_raw_counts(&c2, h_1sh.len(), 0), 1);
+
+        // Kokushi tenpai (13 orphans -> iso >= 3, must still return true!)
+        let h_ko: Vec<Tile> = ["1m", "9m", "1p", "9p", "1s", "9s", "1z", "2z", "3z", "4z", "5z", "6z", "7z", "2m"]
+            .iter().map(|s| parse(s).unwrap()).collect();
+        let c3 = counts_of(&h_ko);
+        assert!(is_tenpai_or_better_raw(&c3, h_ko.len(), 0));
+        assert_eq!(shanten_raw_counts(&c3, h_ko.len(), 0), 0);
+
+        // Chiitoitsu tenpai (6 pairs + 2 isolated honors -> must return true!)
+        let h_ch: Vec<Tile> = ["1m", "1m", "3m", "3m", "5m", "5m", "7m", "7m", "9m", "9m", "1p", "1p", "1z", "2z"]
+            .iter().map(|s| parse(s).unwrap()).collect();
+        let c4 = counts_of(&h_ch);
+        assert!(is_tenpai_or_better_raw(&c4, h_ch.len(), 0));
+        assert_eq!(shanten_raw_counts(&c4, h_ch.len(), 0), 0);
+    }
+}
+
+/// Fast zero-allocation check matching `waits_of(tiles, n_melds).contains(&tile)`.
+#[inline]
+pub fn is_wait_of(tiles: &[Tile], n_melds: usize, tile: Tile) -> bool {
+    let t = norm(tile);
+    let mut c_raw = [0u8; 34];
+    let mut all_orphans = true;
+    let mut cand_mask = 0u64;
+    for &x in tiles {
+        let nx = norm(x);
+        c_raw[nx as usize] += 1;
+        if !ORPHANS[nx as usize] {
+            all_orphans = false;
+        }
+        cand_mask |= 1u64 << nx;
+        if nx < 27 {
+            let r = (nx % 9) as i32;
+            let base = (nx - (nx % 9)) as i32;
+            for d in [-2i32, -1, 1, 2] {
+                let rr = r + d;
+                if (0..=8).contains(&rr) {
+                    cand_mask |= 1u64 << (base + rr);
+                }
+            }
+        }
+    }
+    if c_raw[t as usize] >= 4 {
+        return false;
+    }
+    if !all_orphans && (cand_mask & (1u64 << t)) == 0 {
+        return false;
+    }
+    let n = tiles.len();
+    // Adding `t` yields AGARI iff `tiles` is tenpai AND `t` completes it (when `n % 3 == 1`).
+    // Also verify `shanten_raw_counts(&c_raw, n, n_melds) == 0` when n is unusual so parity is exact.
+    let mut c_with = c_raw;
+    c_with[t as usize] += 1;
+    let nm_with = if n + 1 > 14 { 0 } else { n_melds.min((14 - (n + 1)) / 3) };
+    let padded_with = padded_counts_raw(&c_with, nm_with);
+    if !is_agari_counts(&padded_with) {
+        return false;
+    }
+    // Confirm `shanten_hand(tiles, n_melds) == 0` (exact parity with `waits_of`).
+    shanten_raw_counts(&c_raw, n, n_melds) == 0
+}
+
 /// PyMahjongTable._waits_of: tiles completing a 13-tile-state hand (empty
 /// unless the hand is tenpai). Returned in candidate (34-index) order.
 pub fn waits_of(tiles: &[Tile], n_melds: usize) -> Vec<Tile> {
-    if shanten_hand(tiles, n_melds) != 0 {
+    let n = tiles.len();
+    let mut c_raw = [0u8; 34];
+    let mut all_orphans = true;
+    let mut cand_mask = 0u64;
+    for &x in tiles {
+        let nx = norm(x);
+        c_raw[nx as usize] += 1;
+        if !ORPHANS[nx as usize] {
+            all_orphans = false;
+        }
+        cand_mask |= 1u64 << nx;
+        if nx < 27 {
+            let r = (nx % 9) as i32;
+            let base = (nx - (nx % 9)) as i32;
+            for d in [-2i32, -1, 1, 2] {
+                let rr = r + d;
+                if (0..=8).contains(&rr) {
+                    cand_mask |= 1u64 << (base + rr);
+                }
+            }
+        }
+    }
+    if shanten_raw_counts(&c_raw, n, n_melds) != 0 {
         return Vec::new();
     }
+    let nm_with = if n + 1 > 14 { 0 } else { n_melds.min((14 - (n + 1)) / 3) };
     let mut out = Vec::new();
-    let mut with = tiles.to_vec();
-    for i in wait_candidates(tiles) {
-        if tiles.iter().filter(|&&t| norm(t) == i).count() >= 4 {
+    for i in 0..34u8 {
+        if !all_orphans && (cand_mask & (1u64 << i)) == 0 {
             continue;
         }
-        with.push(i);
-        if shanten_hand(&with, n_melds) == AGARI {
+        if c_raw[i as usize] >= 4 {
+            continue;
+        }
+        c_raw[i as usize] += 1;
+        let padded = padded_counts_raw(&c_raw, nm_with);
+        if is_agari_counts(&padded) {
             out.push(i);
         }
-        with.pop();
+        c_raw[i as usize] -= 1;
     }
     out
 }

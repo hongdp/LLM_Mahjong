@@ -147,7 +147,7 @@ def expected(ra, rb):
 
 def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
                      temp_a: float = 1.0, temp_b: float = 1.0,
-                     hanchan: bool = False):
+                     hanchan: bool = False, **kw):
     """Vectorized duplicate match — stable entry point; the implementation
     lives in src/eval/vec_arena.py since the 2026-11-01 clean-up (same
     rollout config as the rating-v2 table driver). Returns (per-deal
@@ -155,7 +155,7 @@ def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
     scores full matches by uma and `deals` counts matches."""
     from src.eval.vec_arena import play_pair_vector as _impl
     return _impl(path_a, path_b, deals, seed0, parallel, device,
-                 temp_a=temp_a, temp_b=temp_b, hanchan=hanchan)
+                 temp_a=temp_a, temp_b=temp_b, hanchan=hanchan, **kw)
 
 
 def play_pair(name_a, path_a, name_b, path_b, deals, seed0, parallel, device,

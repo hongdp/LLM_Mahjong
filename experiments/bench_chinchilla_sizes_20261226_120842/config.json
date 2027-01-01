@@ -1,0 +1,25 @@
+{
+  "experiment": "bench_chinchilla_sizes_20261226_120842",
+  "arches": [
+    "convformer_xs_v3r_m46",
+    "convformer_s_v3r_m46",
+    "convformer_m_v3r_m46",
+    "convformer_ml_v3r_m46",
+    "convformer_l_v3r_m46",
+    "convformer_xl_v3r_m46"
+  ],
+  "gate_batches": [1, 37, 128, 512, 1024, 2048],
+  "gate_max_diff_limit": 0.1,
+  "games_per_iter": 2048,
+  "dup_k": 8,
+  "games_per_worker": 1024,
+  "warmup_iters": 2,
+  "timed_iters": 5,
+  "effective_batch": 4096,
+  "microbatches_all": [2048],
+  "microbatches_direct_ok": ["convformer_xs_v3r_m46", "convformer_s_v3r_m46", "convformer_m_v3r_m46", "convformer_ml_v3r_m46", "convformer_l_v3r_m46"],
+  "secure_3090_usd_per_h": 0.50,
+  "secure_3090_ratio_vs_4080": 0.90,
+  "iso_budgets_usd": [5, 15, 40],
+  "out_json": "/data/LLM_Mahjong/experiments/probes/bench_chinchilla_sizes_20261226_120842/results.json"
+}

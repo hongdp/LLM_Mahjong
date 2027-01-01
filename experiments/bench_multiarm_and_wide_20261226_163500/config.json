@@ -1,0 +1,51 @@
+{
+  "experiment": "bench_multiarm_and_wide_20261226_163500",
+  "partA_multiarm": {
+    "arch": "convformer_m_v3r_m46",
+    "ckpt": "/data/LLM_Mahjong/experiments/exp124s2_S2/games_256000000.pt",
+    "total_games": 14336,
+    "games_per_iter": 2048,
+    "dup_k": 8,
+    "games_per_worker": 1024,
+    "batch": 4096,
+    "ga": 1,
+    "lr": 3e-5,
+    "cpu_threads": 12,
+    "stagger_s": 15.0,
+    "configs": [
+      {"name": "1arm_async_fp8", "n_arms": 1, "mode": "async", "mps": false},
+      {"name": "2arm_async_fp8_nomps", "n_arms": 2, "mode": "async", "mps": false},
+      {"name": "2arm_fast_sync_fp8_nomps", "n_arms": 2, "mode": "fast_sync", "mps": false},
+      {"name": "2arm_async_fp8_mps", "n_arms": 2, "mode": "async", "mps": true},
+      {"name": "2arm_fast_sync_fp8_mps", "n_arms": 2, "mode": "fast_sync", "mps": true}
+    ]
+  },
+  "partB_wide_vs_deep": {
+    "mode": "async",
+    "total_games": 10240,
+    "games_per_iter": 2048,
+    "dup_k": 8,
+    "games_per_worker": 1024,
+    "batch": 4096,
+    "lr": 1e-4,
+    "arches": [
+      ["convformer_m_v3r_m46", 160, 6, 5, 1],
+      ["convformer_wm_v3r_m46", 256, 6, 8, 1],
+      ["convformer_l_v3r_m46", 256, 8, 8, 2],
+      ["convformer_wxl_v3r_m46", 384, 6, 12, 2],
+      ["convformer_xl_v3r_m46", 288, 11, 9, 2]
+    ],
+    "precisions": ["bf16", "fp8"]
+  },
+  "partC_kernel_microbench": {
+    "arches": [
+      "convformer_wm_v3r_m46",
+      "convformer_wxl_v3r_m46",
+      "convformer_xl_v3r_m46"
+    ],
+    "b_inf": 512,
+    "b_trn": 2048,
+    "modes": ["bf16", "fp8_proj_ffn2", "fp8_all"]
+  },
+  "out_json": "/data/LLM_Mahjong/experiments/probes/bench_multiarm_and_wide_20261226_163500/results.json"
+}

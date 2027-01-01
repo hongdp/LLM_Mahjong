@@ -44,7 +44,8 @@ English | [中文](README.zh.md)
 
 | Model | Training signal | Params | Self-play games | Share vs bc49 | Walls |
 |---|---|---|---|---|---|
-| **exp124 ConvFormer @ 256M** (deployment champion, pure lineage; interim read) | self-play only | 2.0M | 256M | **0.5230 ± 0.0033** | 20,000 |
+| **exp136_B2 ConvFormer46v2 @ 288M** (deployment champion, pure lineage) | self-play only (`m83_b21` hotstart from 256M) | 2.0M | 288M | **0.5254 ± 0.0033** | 20,000 |
+| **exp124 ConvFormer @ 256M** (prev pure-lineage champion) | self-play only | 2.0M | 256M | **0.5230 ± 0.0033** | 20,000 |
 | **exp124 ConvFormer @ 192M** | self-play only | 2.0M | 192M | **0.5113 ± 0.0032** | 20,500 |
 | Mortal 298k | external reference | ≈10.8M | — | 0.5039 ± 0.0041 | 10,500 |
 | **bc49** (deployment champion, human-prior lineage) | BC on 18.5k human games | 2.0M | — | 0.500 (reference) | — |
@@ -73,20 +74,22 @@ Scope of these numbers: one training seed, the exp124 recipe, T=0, the current e
 |---|---|---|
 | Training signal | Self-play from random initialisation. No human data and no external model, ever. | Behaviour cloning on Tenhou Houou logs, optionally followed by RL on the prior. |
 | Role | Discover the whole skill stack unaided, AlphaZero-style. | Calibrate the scale and diagnose the pure line; bc49 is the reference every model is read against. |
-| Current best | **exp124 ConvFormer @ 256M**, deployment champion (0.5230 vs bc49; 192M: 0.5113) | **bc49**, deployment champion of the BC line; ties Mortal |
+| Current best | **exp136_B2 ConvFormer46v2 @ 288M**, deployment champion (0.5254 vs bc49; +432 ± 142 uma vs 256M, `z=+3.05`) | **bc49**, deployment champion of the BC line; ties Mortal |
 | Rules of the lineage | Human- and teacher-derived models are yardsticks only and never enter the champion line or the opponent pool. Situational curricula and rule variants are out. Leagues of the model's own frozen snapshots and EMA self-anchors count as pure. | Path so far: Houou BC (bc49) → RL on the prior (exp46) → hanchan placement training (exp55-D). RL on the prior ties bc49 and does not beat it. |
 
-## Current status (2026-11-12)
+## Current status (2026-12-28)
 
-**Deployment champions: exp124 @ 256M and bc49.** One per lineage, on the same 2.0M-parameter architecture
-(ConvFormer × v3r encoder × 46-slot action head), both always played greedy (T=0).
+**Deployment champions: exp136_B2 @ 288M and bc49.** Both always played greedy (T=0).
 
-- **exp124 ConvFormer @ 256M** (pure lineage, self-play RL only) is the strongest model in our evaluation.
-  Head-to-head against bc49 on 20,000 duplicate walls it wins 0.5230 ± 0.0033 of the deals, 7 standard errors
-  above parity. It is listed in place of the 192M checkpoint (0.5113 ± 0.0032) because it reads
-  +1.09 ± 0.43 pp higher on the same walls. Checkpoint: `experiments/exp124s2_S2/games_256000000.pt`
-  (not in git; GCS copy, how to run it and the training recipe are in
+- **exp136_B2 @ 288M** (pure lineage, crowned 2026-12-28, replacing `exp124 @ 256M`) uses `convformer_m_v3r_m83_b21`
+  (2,004,591 params, independent 2-step riichi head + cross-suit same-number attention buckets), hotstarted with zero
+  skipped weights from `exp124 @ 256M` and continued to 288M games. Against `256M` directly (`n=6,000` paired
+  hanchan): **`+432 ± 142` uma/seat/hanchan (`z=+3.05`)**; single-hand `0.5043 ± 0.0032` (`n=20,000`). Against `bc49`:
+  **`0.5254 ± 0.0033`** single-hand (`n=20,000`) and **`+1,208 ± 203` uma** paired hanchan (`n=3,000`, `z=+5.96`,
+  match-win `54.17%`). Checkpoint: `experiments/exp136_B2/games_288000000.pt` (local; GCS pending; details in
   [docs/champion_model.md](docs/champion_model.md)).
+- **exp124 ConvFormer @ 256M** (previous pure-lineage champion, 2026-11-12 to 2026-12-28) reads 0.5230 ± 0.0033
+  single-hand / +755 ± 204 uma hanchan against `bc49`.
 - **bc49** (human-prior lineage; pure BC on 18.5k Tenhou Houou games, holdout accuracy 0.806) is the BC
   champion and the reference every other model is read against. On the hanchan all-greedy ladder (the
   cleanest scale; 13 anchors, 200 duplicate pairs each): Mortal 298k 1465 ± 12, exp46-I 1457 ± 11,
@@ -330,6 +333,7 @@ session log format, protocol pitfalls) · [tools/majsoul_bridge/WINDOWS.md](tool
   - 2026-09-06 → 10-02: the $200 pure-line program on CNNs; scaling plateaus near 0.46 against bc49.
   - 2026-10-31 → now: the model-class change (exp124). The pure line reaches bc49 at 112–133M games and passes
     it at 192M.
+  - 2026-12-28: `exp136_B2 @ 288M` (`m83_b21`) succeeds `exp124 @ 256M` as pure-lineage deployment champion (+432 ± 142 uma vs 256M, `z=+3.05`, 6,000 hanchan).
   - 2026-11-12: exp124 @ 256M becomes a deployment champion alongside bc49.
 
 ## Third-party components and terms

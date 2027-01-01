@@ -166,6 +166,31 @@ class MortalActionSpace(ActionSpace):
         return None
 
 
+class Mortal83ActionSpace(MortalActionSpace):
+    """83-slot extension of Mortal's 46-slot space (`ConvFormer46v2`).
+
+    Step-1 decisions and step-2 kan-select use slots 0..45 identically to
+    `MortalActionSpace` (with 46..82 masked False). Step-2 riichi-select uses
+    slots 46..82 exclusively (46..79 plain discard 0..33, 80..82 red-5 5m/5p/5s,
+    0..45 masked False), so a stateless policy head can separate riichi-discard
+    ordering from plain/dama discards.
+    """
+
+    name = "mortal83"
+    dim = _ma.MORTAL83_ACTION_DIM
+
+    def mask(self, actions, mode=None, table=None, pid=None):
+        if mode in self._KINDS:
+            actions = [a for a in actions
+                       if _kind_of(a) in self._KINDS[mode]]
+        m, lookup = _ma.legal_mask_83(
+            actions,
+            at_riichi_select=(mode == "riichi"),
+            at_kan_select=(mode == "kan"),
+        )
+        return torch.tensor(m, dtype=torch.bool), lookup
+
+
 def _kind_of(action_xml: str) -> str:
     m = _ma.ACTION_RE.search(action_xml)
     return m.group(1) if m else ""
@@ -174,6 +199,7 @@ def _kind_of(action_xml: str) -> str:
 REGISTRY: Dict[str, ActionSpace] = {
     NativeActionSpace.name: NativeActionSpace(),
     MortalActionSpace.name: MortalActionSpace(),
+    Mortal83ActionSpace.name: Mortal83ActionSpace(),
     NativeFoldActionSpace.name: NativeFoldActionSpace(),
     "native_fold_free": NativeFoldActionSpace(restrict=False, name="native_fold_free"),
 }
@@ -186,6 +212,8 @@ def space_of_arch(arch: str) -> str:
     arch (and every checkpoint carrying its name) on the incumbent space.
     """
     arch = arch or ""
+    if "_m83" in arch:
+        return Mortal83ActionSpace.name
     if "_m46" in arch or arch.startswith("mortal_full"):
         return MortalActionSpace.name
     if arch.endswith("_v3rfl"):

@@ -658,6 +658,8 @@ bash 是边读边执行脚本文件的。BR2 训练还在 `wait $P1` 时，我�
 - 连带：2,000 局的接管探针分辨率只有 ≈±95 分/决策，判 ±100 量级的效应要 ≥2 万局；选变体与确认检验必须用不重叠的种子段。
 
 - 2026-09-22 坏宿主追加：社区 3090 Ti 宿主 **64411a92**（28 vCPU）上传 ≈30 KB/s（24 MB ckpt 8 min 传不完），终止（≈$0.07）。发射脚本应在 scp 大文件前先测 1 MB 传输速率（<1 MB/s 即弃机）。另：清理进程时 pkill -f 又一次自匹配杀了自己的 shell（exit 144）——先 pgrep 列 PID，再单独 kill。
+- 2026-12-26 坏宿主追加：社区 RTX 4090（`$0.34/h`）抽中 4 台坏宿主 **64411ede**、**64410e54**、**64411a09**、**64411a59**（IP `211.72.37.229`, `cuda 13.2`）——尽管 `nvidia-smi` 可见 GPU 且 `/dev/nvidia*` 存在，`cuInit(0)` 全部返回 `999`（`CUDA unknown error`）；均已立即终止并确认 `404`（合计 `≈$0.05`）。社区 RTX 5080 宿主 **6441267c**、**64412680**、**6441260d**（均 `100.65.38.x` 内网 HTTP）无公网 `22/tcp` 映射（约 1 min 后终止并确认 `404`）。社区 RTX 5090 宿主 **64411a06**（IP `99.69.17.69`，与历史坏宿主 `64411661` 同 IP，`cudaVersion: 13.0`）`cuInit(0) == 999`（已终止并确认 `404`；订 `5090` 须设 `minCudaVersion: "13.2"` 跳过）。**新硬规则**：开机后、上传 `repo.tgz` 之前，必须先跑 2 秒 `cuInit(0) == 0` 守卫（远端命令内带 `set -e`：`ctypes.CDLL('libcuda.so.1').cuInit(0)`），任一失败立刻删机并核验 `404`。
+- **2026-12-26 禁选 L40S（用户规则）**：`NVIDIA L40S`（`$0.79/h` Community / `$1.09/h` Secure）又贵又慢（350W TDP 封顶，实测 `WM+WXL` 仅 `254 g/s`），**以后除非明确必须大显存（`>24/32 GB`），否则一律不考虑 `L40S`**；优先 Community `4090 / 5080 / 5090`，无货时允许回退 Secure `4090`。
 
 ### 2026-09-22 探索噪声与 PPO 更新口径
 - 用与采样策略不同的策略（干净网）记录 logprob、比值从 1 起步、不做重要性加权：PPO 的 clip 只约束比值不约束 logit 尺度，噪声采到的 π≈1e-5 动作偶得正优势就被无限抬高，12M 局后 logit 跨度 8→188、策略崩坏（exp97）。任何离策略采样（参数噪声、混合温度、单点偏离）都要记录**实际行为策略**的 logprob，或显式加 KL(π_old‖π_new) 惩罚；在轨必看 approx_kl 与 logit 跨度。
@@ -859,3 +861,24 @@ exp124（bc49 同结构 ConvFormer46 纯血从零）32M 局读数 0.481，比 cn
 - 事实：exp124 的 288M / 320M 对 bc49 的成对半庄比 256M 高 +844 ± 265 / +674 ± 268 uma（同场配对，z 3.2 / 2.5），但对 256M 的直接头对头只有 +315 ± 201 / +60 ± 205；单局刻度间接 −0.46 ± 0.41 pp、直接 +0.18 ± 0.32 pp（`h2h_champion_exp124_20261113_094928`）。
 - 原因：对 bc49 的读数回答的是"谁更能赢 bc49"，含对手特异成分；多个检查点里挑读数最高的又叠加了事后挑选。
 - 规矩：易主 / 检查点排序只认候选对现役冠军的直接头对头（单局 + 半庄两个刻度）；对 bc49 的读数只用于"是否过 bc49 线"和纵向走势。判决里程碑的自动循环里同时挂这一项（`exp124s2_ops/h2h_loop.sh`）。
+
+## 2026-12-26 训练引擎全栈优化、`engine_fingerprint` 故意变更与新默认配方
+- **`engine_fingerprint()` 故意变更（`3c6989db58d91b92 → 4ad20b5d55325e74`）**：Python（`src/tasks/mahjong/table.py`）与 Rust（`rust/riichi_rs/src/table.rs`）同步修复了 `kuikae` 死胡同 bug（3 副露/2 副露/赤五 `0x`/`5x` 归一化）。**云端 pod 必须重编或随包投递新版 `riichi_rs` wheel**（含 `NativeAction`、`encode_u8`、`m46_first_mask` 与 `kuikae` 修复），否则新训练器与旧 wheel 不兼容或规则指纹错位。
+- **GPU 内核实测边界**：PyTorch `2.12` 已自动把 `L=35` SDPA 路由至 Cutlass `64×64` FMHA（并非慢路径 `MATH`）；自定义 Triton 融合 RelBias Attention（`convformer::relbias_attn_{fwd,bwd}`）在前+反向比 Cutlass 快 `~2.1×`。纯 GEMM `suit_conv` 消除了 cuDNN 隐式 GEMM 瓶颈并支撑单图 `torch.compile(dynamic=True)`（0 graph breaks）。
+- **Ada FP8 实测边界**：裸 `torch._scaled_mm` 在 XL FFN 上快 `1.49×`（`132` vs `88.6 TFLOPS`），但当前动态 per-tensor `amax` + 双量化开销在 `D ≤ 288` 下主导耗时，反慢于 BF16 ⇒ 默认保持 `fp8=False`，直至实现延迟缩放/融合 epilogue FP8。
+- **`fast_sync` 编译守卫抖动坑**：成熟权重 `M_256M` `fast_sync` 迭代 6–7 出现 `roll=8.10s / 5.10s`（清洁迭代 `1.70s`），系未预热 `B=1` 触发 `torch.compile` shape-guard 重编译；生产优先用 `--async_rollout` 或 `--stream_rollout`（均已预热），或为 sync 补齐 `B=1` 预热。
+- **新推荐默认 PPO 参数**：`--engine rust --workers 1 --games_per_worker 1024 --fast_trunk --compile --bf16_rollout --rollout_values --amp_update --m46_one_forward --fused_adam --uint8_pack --compile_loss`；`XL` 必加 `--grad_accum 2`（`nvidia-smi` 峰值 `10.34 GiB`，16/20/24 GB 卡通用）；重叠模式选 `--async_rollout`（4080 实测最快且显存更低）或 `--stream_rollout --stream_chunk_games 512`（更低 `approx_kl`）。
+- **`stream` 模式 `train_log.json` 解析坑**：`--stream_rollout --stream_chunk_games 512` 每行记录的是 `stream/chunks`（4 个 512 局块）的均值（`iter_s`、`n_raw`、`rollout_s` 均为单块值），直接用 `2048 / mean(iter_s)` 会把 `games/s` 虚标 `4×`！一律用稳态墙钟口径 `(games[-1] - games[1]) / (wall_s[-1] - wall_s[1])`，分相耗时与 `n_raw` 需乘 `stream/chunks` 才对应每 2,048 局。
+
+## 2026-12-26 延迟缩放 Ada FP8（`--fp8`）五条硬教训
+1. **PyTorch 2.12 `InductorError: CantSplit`**：把 `pad = (-B) % 16` 放进 `torch.compile(dynamic=True)` 图内会破坏 SymPy 整除性推导。修法：把 `%16` 补齐放到编译图外的 eager 包装 `_fp8_padded_fn`，图内恒为 `B % 16 == 0`。
+2. **Dynamo float 全局变量崩溃**：在 `torch.autograd.Function.forward/backward` 里引用模块级浮点常量 `_FP8_MAX` 会触发 `AssertionError: lift_tracked_freevar_to_input`。修法：在 autograd 函数内直接写字面量 `-448.0, 448.0`。
+3. **`LayerNorm` 在 bf16 autocast 下输出 `float32`**：旧版 `_lin` 只判 `x.dtype in (bf16, fp16)`，静默跳过了 `qkv` 与 `ffn[0]`（也混杂了 `fp8_quality_tier1`）；而诊断证明 `M_256M` 上 `qkv`/`ffn0` 的离群值敏感且损失融合，保留在 BF16、仅对 `proj + ffn2` 跑延迟缩放 FP8（`fp8_layers="proj_ffn2"`）在精度与速度上严格 Pareto 最优。
+4. **`sgo` 必须按 `ref_batch=_mb` 缩放并做启动前真实反向校准**：无初始反向校准时 `iter 1` 的 `go_max=0.0`（`sgo` 大 ~50×）会把 `xl_async` 踹进持续的周期 2 熵振荡（`kl=0.0099`）；用 `256` 行校准却不乘 `n / ref_batch` 会让 `sgo` 恒大 `16×`。补齐后 `xl_async` `kl` 回落到 `0.0031`，`M pg_only` 与自校准逐位吻合。
+5. **Dynamo frame-cache 碰撞与多余 FP32 编译**：同进程编译 BF16 与 FP8 模型时共用一个 `<lambda>` 代码对象会报 `'NoneType' object has no attribute 'stride'` 重编译；用独立 `def _trunk_fp8 / _trunk_bf16` 隔离。`train_dnn_ppo.py` 的 `probe` 前向在 `--fp8` 下须包入 BF16 autocast，避免多编译一份无用 FP32 图。另外注意窄模型（`D=160/288`）受 Roofline 显存带宽约束，`proj_ffn2` FP8 端到端仅提速 `+2%–6%`（推理 `+19%–20%`）。
+
+## 2026-12-26 Tensor Core 128-tile 架构对齐、单卡多臂并行与 Wave 3+ 2-actor 预案
+- **永久架构硬规则（用户 2026-12-26）**：未来新模型宽度 `D` 优先取 **`128` 倍数**（`128 / 256 / 384 / 512`），退而求其次 `64` 倍数（`192 / 320`），避开 `128k+32` 尾块浪费（如 `160 / 288`）；每头维度 `dh ∈ {32, 64}` 以对齐 Triton Attention `BLOCK_D`；batch/M 对齐 `16`（训练 `128`）。实测证言（`bench_multiarm_and_wide_20261226_163500`）：`WXL (384×6, 11.26M)` 比同参 `XL (288×11, 11.37M)` 快 **`+36.3%`（vs BF16）/ `+27.2%`（vs FP8）**，端到端 MFU 从 `39.4%` 跃升至 **`52.9%`**，显存反省 `1.28–3.04 GiB`。
+- **单卡多臂并行配方**：`--cpu_threads $((VCPU / N_ARMS))` 均分 CPU + `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` + `--async_rollout --fp8`。本机 4080 16GB 实测 `2×M_256M` 显存 `10.7 GiB`，no-MPS 即达 **`1.936×`**，开 CUDA MPS 达精确 **`2.000×`**（零减速、零 OOM）。多臂共卡本质是“不缩减 batch 的跨臂乒乓”，严格优于已证伪的单臂双缓冲 VecEnv（`-20% to -30%`）。
+- **训练默认维持 `fp8_layers="proj_ffn2"`**：Part C 微基准证明 `fp8_all` 仅比 `proj_ffn2` 快 `trn@2048` `-1.7%`（`WM`）至 `+3.9%`（`WXL`），虽纯推理快 `1.40–1.66×`，但不值得承担 `qkv`/`ffn0` 离群值风险。
+- **Wave 3+ 单臂长跑 `2-actor → 1-learner` 预案（备忘防忘）**：若 Wave 3 赢家是宽模型（`WM` / `WXL`）或 `--ppo_epochs 2`，实测 `rollout_s = 0.00s`（`T_update > T_rollout` 已完全遮蔽 rollout），无需改 actor（24GB 空余显存可改 `--grad_accum 1` 或并排跑论文定稿所需第 2 随机种子）。**仅当 Wave 3 赢家是 `M (160×6, ep=1)` 且确定只跑单种子时**，把 `train_dnn_ppo.py` 单槽 `_pending` 扩展为 2-actor 队列（上线前短测确认 `lag=2` 下 KL 与收敛无损），可吃回 `~20–25%` 墙钟加速。

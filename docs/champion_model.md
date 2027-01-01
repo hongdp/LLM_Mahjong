@@ -5,38 +5,30 @@
 > 榜单原始数字在 [experiments/LEADERBOARD.md](../experiments/LEADERBOARD.md)，实验原委在
 > [experiments/INDEX.md](../experiments/INDEX.md) / [experiments/FINDINGS.md](../experiments/FINDINGS.md)。
 
-## 1. 现役冠军速览（2026-11-12）
+## 1. 现役冠军速览（2026-12-28）
 
-**部署冠军两个并列：exp124 @ 256M（纯血谱系，我们评测里最强）与 bc49（人类先验谱系，BC 线冠军、所有读数的参照）。**
-两者网络结构、观测编码、动作空间完全相同，实战与终审一律 T=0。
+**部署冠军两个并列：exp136_B2 @ 288M（纯血谱系，我们评测里最强）与 bc49（人类先验谱系，BC 线冠军、所有读数的参照）。**
+`exp136_B2 @ 288M` 于 2026-12-28 接替前任纯血冠军 `exp124 @ 256M`；实战与终审一律 T=0 贪心。
 
-| 项 | **exp124 @ 256M** | **bc49** |
+| 项 | **exp136_B2 @ 288M** | **bc49** |
 |---|---|---|
-| 全称 | exp124 A ConvFormer，2.56 亿局里程碑（Stage 2 的 `games_256000000.pt`） | `bc49_convformer_m_v3r_m46_full` |
-| 谱系 | 纯血（零人类数据、零外部模型，从零自对弈） | 人类先验（天凤凤凰卓牌谱行为克隆） |
-| 加冕 | 2026-11-12（用户决定与 bc49 并列部署） | 2026-08-27 exp49-B；纪元 6 全池重校后仍是部署冠军 |
-| 架构 | `convformer_m_v3r_m46` — ConvFormer（d=160 / 6 层 / 5 头）+ Mortal 式 46 槽结构化动作头 | 同左 |
-| 参数量 | **2,004,239（2.00M）**；checkpoint **24.2 MB**（含优化器状态） | **2,004,239（2.00M）**；fp32 checkpoint **8.05 MB** |
+| 全称 | exp136 `W2-B2` ConvFormer46v2，2.88 亿局（`exp136_B2/games_288000000.pt`） | `bc49_convformer_m_v3r_m46_full` |
+| 谱系 | 纯血（零人类数据、零外部模型；由 `exp124 @ 256M` 零缺键热启动续训 `32M`） | 人类先验（天凤凤凰卓牌谱行为克隆） |
+| 加冕 | 2026-12-28（用户决定接替 `256M`，与 `bc49` 并列部署） | 2026-08-27 exp49-B；纪元 6 全池重校后仍是部署冠军 |
+| 架构 | `convformer_m_v3r_m83_b21` — ConvFormer（d=160 / 6 层 / 5 头）+ 跨花色同数注意力桶 + 独立立直二步头 | `convformer_m_v3r_m46` — 同主干 + Mortal 式 46 槽结构化动作头 |
+| 参数量 | **2,004,591（2.00M）**；checkpoint **24 MB**（含优化器状态） | **2,004,239（2.00M）**；fp32 checkpoint **8.05 MB** |
 | 观测编码 | `v3r`：**56 平面 × 34 张 + 29 标量**（完整公开记录 + 赤宝牌平面） | 同左 |
-| 动作空间 | `mortal46`（46 槽：34 打牌 + 3 赤五 + 立直/吃×3/碰/杠/和/流局/pass） | 同左 |
-| 训练信号 | 纯自对弈 PPO，**2.56 亿局**，单种子；无人类牌谱、无外部模型 | 纯 BC（无 RL）：训练 **18,458 局**凤凰卓牌谱 + holdout 1,000 局（语料共 20.9k 局） |
-| **对 bc49 头对头**（T=0 单局复式） | **0.5230 ± 0.0033**（20,000 副牌山，高出五五开 7 个标准误）；同牌山比 192M 检查点高 +1.09 ± 0.43 pp | —（参照） |
-| **对 bc49 成对半庄**（T=0 2v2 复式） | **+755 ± 204 uma / 座位 / 半庄**（3,000 场，z 3.7，场胜率 0.526）；同口径 192M +681 ± 202、224M +1,023 ± 203、288M +1,599 ± 202、320M +1,428 ± 199、384M +1,551 ± 202 | —（参照） |
+| 动作空间 | `Mortal83ActionSpace`（83 槽，含独立立直舍牌二步头） | `mortal46`（46 槽：34 打牌 + 3 赤五 + 立直/吃×3/碰/杠/和/流局/pass） |
+| 训练信号 | 纯自对弈 PPO，累计 **2.88 亿局**（`0→256M` 沿用 `exp124`，`256→288M` BF16 热启动 `m83_b21`，单种子 `1363`） | 纯 BC（无 RL）：训练 **18,458 局**凤凰卓牌谱 + holdout 1,000 局（语料共 20.9k 局） |
+| **对前冠军 `256M` 直接头对头**（T=0 复式） | **半庄 `+432 ± 142` uma / 座位 / 半庄**（`6,000` 场，`z=+3.05`, `p≈0.0023`）；单局 `0.5043 ± 0.0032`（`20,000` 牌山） | — |
+| **对 `bc49` 头对头**（T=0 单局复式） | **`0.5254 ± 0.0033`**（`20,000` 副牌山，`+819 pts/wall`；分段 `0.5261 / 0.5247`） | —（参照） |
+| **对 `bc49` 成对半庄**（T=0 2v2 复式） | **`+1,208 ± 203` uma / 座位 / 半庄**（`3,000` 场，`z=+5.96`，胜率 `54.17%`；配对领先 `256M` `+453 ± 267` uma） | —（参照） |
 | BC 精度 | — | holdout **0.8059**（649,328 决策；打牌 0.771 / 副露 0.743 / 立直 0.795）；出货权重 = epoch 6 |
 | 部署刻度 Elo（纪元 6 梯子） | 未上梯子 | **1189.0 ± 7.9**（候选 T=0 vs 13 锚 T=1，n=200/锚，纪元 6 池） |
-| 外部参照（真 Mortal 298k） | 192M 检查点：**直接单局复式对 Mortal 0.5033 ± 0.0033（20,500 牌山，±1 pp 内等价；11-15）**；同牌山上对 bc49 的份额比 Mortal 高 +0.75 ± 0.43 pp（2 万牌山）；四方半庄 uma 192M − Mortal −495 ± 978（同档）。256M 未对 Mortal 测 | Mortal 1199.6 ± 8.0（同协议）→ **北极星差距 ~10 ± 11** |
-| 防守探针 | 144M 检查点：安慰剂配对弃和探针 0.171（bc49 0.165）；256M 未测 | `defense_iq` **0.184** |
-| 人类刻度 | 133M 检查点雀魂 maka 3 局 S / B- / S；256M 未测 | 雀魂 maka 两轮 **S+** |
+| 外部参照（真 Mortal 298k） | `exp124` 192M 检查点直接单局对 Mortal `0.5033 ± 0.0033`；`B2 @ 288M` 未对 Mortal 测 | Mortal 1199.6 ± 8.0（同协议）→ **北极星差距 ~10 ± 11** |
 | **推理温度** | **T = 0（贪心）** | **T = 0（贪心）**——同一模型 T=1 采样实测弱 **484 ± 418 点/副**（exp25） |
 
-**加冕依据与范围**：[§7](#7-版本更新流程新冠军加冕后必须做的事) 的判据（双方 T=0 头对头显著为正）在两个刻度都满足：
-单局复式 0.5230 ± 0.0033（20,000 牌山，11-12），成对半庄 +755 ± 204 uma / 座位 / 半庄（3,000 场，11-13 补跑，`experiments/hanchan_verdict_exp124_20261113_082250/`）。
-范围戳：单训练种子、本项目复式协议与引擎、对手只有 bc49；纪元 6 梯子评级没有在 exp124 检查点上跑过。
-半庄刻度上 256M 相对 192M 没有可分辨的提升（+73 ± 272），288M / 320M 两个后期检查点读数更高（比 256M 高 +844 ± 265 / +674 ± 268；单局刻度 320M 对 256M 是 −0.46 ± 0.41 pp，两个刻度排序不一致）；
-但对 256M 的直接头对头（11-13，半庄 3,000 场 + 单局 20,000 牌山）没有分出胜负：288M 半庄 +315 ± 201 uma、单局 0.4959 ± 0.0032；320M 半庄 +60 ± 205、单局 0.5018 ± 0.0032。
-384M 终点（11-15）同种子再做一次：半庄 +82 ± 203 uma、单局 0.4976 ± 0.0032，仍未分出。三个后期检查点对 bc49 的半庄读数都在 +1,400–1,600，但对 256M 的直接对战都打平，
-单局刻度 256 → 320 → 384M 为 0.5230 → 0.5184 → 0.5180（256M 之后不再上升）。**冠军不变，仍为 256M。**
-Stage 2 训练于 2026-11-15 结束（384M 局，`experiments/exp124_convformer_scale_prereg/`）；384M 权重留在本地 `experiments/exp124s2_S2/games_384000000.pt`，未上传（未加冕）。
+**加冕依据与范围（2026-12-28）**：`exp136_B2 @ 288M` 在加冕复审（`/data/LLM_Mahjong/experiments/probes/exp136_final_verdict/coronation_recheck.log`）中，对前冠军 `256M` 的直接成对半庄扩样至 `6,000` 场（4×1,500）后达 **`+432 ± 142` uma / 座位 / 半庄（`z=+3.05`, `p≈0.0023`, 95% CI `[+154, +710]`）**，对 `bc49` 成对半庄达 **`+1,208 ± 203` uma（`z=+5.96`, 胜率 `54.17%`）**、单局 **`0.5254`**，四把尺子全部一致偏正，4 位率比 `256M` 低 **`1.80 pp`**、飞人率低 **`1.88 pp`**。范围戳：单训练种子、本项目复式协议与引擎、`m83_b21` 热启动续训 `32M`；纪元 6 梯子评级与对 Mortal 直接对战未跑。已通过 `scripts/verify_mjai_bridge.py` 及显式立直二步测试。
 
 **为什么不是 exp46-I**：exp46-I gen10 的梯子分 1198.0 名义更高，但两者**双 T=0 头对头 1000 局
 胜份 0.5005 ± 0.0158**（完全打平），且 I 是在 bc49 上继续 RL 的产物。按「打平不换冠军」规则，
@@ -56,7 +48,8 @@ gsutil cp gs://llm-mahjong-experiments/checkpoints/human_lineage/bc_convformer_m
 
 | 模型 | 副本 | 路径 | 用途 |
 |---|---|---|---|
-| exp124 @ 256M | GCS（权威） | `gs://llm-mahjong-experiments/checkpoints/pure_lineage/exp124_convformer_m_v3r_m46_games_256000000.pt` | 分发 |
+| **exp136_B2 @ 288M** | 本地（待传 GCS） | `/data/LLM_Mahjong/experiments/exp136_B2/games_288000000.pt` | 新纯血冠军（24 MB，`md5 2e01a467fd788dcffb5144ab29ee8bd5`）；GCS 待确认后上传 |
+| exp124 @ 256M | GCS（权威） | `gs://llm-mahjong-experiments/checkpoints/pure_lineage/exp124_convformer_m_v3r_m46_games_256000000.pt` | 前任纯血冠军分发副本 |
 | exp124 @ 256M | 本地 | `experiments/exp124s2_S2/games_256000000.pt` | 日常跑；也是训练机拉回的原件（`milestones.md5` 已核对） |
 | bc49 | GCS（权威） | `gs://llm-mahjong-experiments/checkpoints/human_lineage/bc_convformer_m_v3r_m46_best.pt` | 分发 |
 | bc49 | 本地锚池 | `experiments/_anchors_epoch6/bc49.pt` | 梯子锚点 / 日常跑 |
@@ -201,24 +194,25 @@ python3 scripts/train_dnn_ppo.py --engine rust --arch convformer_m_v3r_m46 --lr 
 | 2026-08-18 | exp17-C（GAE） | 纯血 | cnn_m / v1 | 1079.7（纪元 2 口径） | 首个雀魂实战部署；已退役 |
 | 2026-08-23 | exp27-A | 纯血 | `cnn_m_r` / v1r（首个识赤五） | 1122（T=0，纪元 3） | 纯血谱系前冠军（2026-11-12 由 exp124 接替），1064.5（纪元 6） |
 | 2026-08-27 | **bc49** | 人类先验 | `convformer_m_v3r_m46` / v3r | 1191.4（T=1，纪元 5） | **现役部署冠军（并列）**，1189.0（纪元 6） |
-| 2026-11-12 | **exp124 @ 256M** | 纯血 | `convformer_m_v3r_m46` / v3r | 对 bc49 0.5230 ± 0.0033（T=0 单局复式，20,000 牌山） | **现役部署冠军（并列）**，纯血谱系冠军 |
+| 2026-11-12 | exp124 @ 256M | 纯血 | `convformer_m_v3r_m46` / v3r | 对 bc49 0.5230 ± 0.0033（T=0 单局复式，20,000 牌山） | 纯血谱系前冠军（2026-12-28 由 `exp136_B2 @ 288M` 接替） |
+| 2026-12-28 | **exp136_B2 @ 288M** | 纯血 | `convformer_m_v3r_m83_b21` / v3r | 对 `256M` 半庄 `+432 ± 142` uma（`z=+3.05`, 6,000 场）；对 `bc49` 半庄 `+1,208 ± 203`、单局 `0.5254` | **现役部署冠军（并列）**，纯血谱系冠军 |
 
 并列参照（非冠军）：exp46-I gen10 1198.0（bc49 + RL，双 T=0 头对头打平）、bc51 v3r2 1192.1、
 exp52-P3 hrfC 1187.0、真 Mortal 298k 1199.6（外部黑盒参照）。
 
 ## 9. English quick reference
 
-**Two deployment champions (2026-11-12): exp124 @ 256M and bc49.** Same network: ConvFormer trunk
-(d=160 / 6 layers / 5 heads) with Mortal's 46-slot structured action head, **2,004,239 params**,
-encoder `v3r` = **56 planes × 34 tiles + 29 scalars**. **Always run either at temperature 0.**
+**Two deployment champions (2026-12-28): exp136_B2 @ 288M and bc49.** Both run greedy (`T=0`).
 
-- **exp124 @ 256M** (pure lineage): self-play PPO from scratch, 256M games, no human data, one seed.
-  Head-to-head against bc49 on 20,000 duplicate walls (single deals, both greedy): **0.5230 ± 0.0033**,
-  7 standard errors above parity, and +1.09 ± 0.43 pp above the 192M checkpoint on the same walls.
-  Paired hanchan against bc49: +755 ± 204 uma per seat per hanchan (3,000 matches). Not rated on the
-  epoch-6 ladder. Checkpoint 24.2 MB (optimizer state included). Training ended at 384M (2026-11-15);
-  the 288M / 320M / 384M checkpoints did not separate from 256M in direct head-to-heads on either scale,
-  so 256M remains the champion.
+- **exp136_B2 @ 288M** (pure lineage, crowned 2026-12-28, replacing `exp124 @ 256M`): `convformer_m_v3r_m83_b21`
+  (2,004,591 params, `v3r`, `Mortal83ActionSpace` with independent 2-step riichi head and cross-suit same-number
+  attention buckets), hotstarted with zero skipped weights from `exp124 @ 256M` and continued `256M → 288M` (BF16,
+  single seed `1363`). Direct paired hanchan vs `256M` (`n=6,000`): **`+432 ± 142` uma/seat/hanchan (`z=+3.05`)**;
+  single-hand vs `256M` (`n=20,000`): `0.5043 ± 0.0032` (`+0.43 pp`). vs `bc49`: paired hanchan **`+1,208 ± 203` uma
+  (`z=+5.96`, `n=3,000`, match-win `54.17%`)**, single-hand **`0.5254 ± 0.0033`** (`n=20,000`).
+  Local checkpoint: `/data/LLM_Mahjong/experiments/exp136_B2/games_288000000.pt` (24 MB, `md5 2e01a467…`, GCS pending).
+- **exp124 @ 256M** (previous pure-lineage champion, 2026-11-12 to 2026-12-28): `convformer_m_v3r_m46` (2.00M params),
+  0.5230 ± 0.0033 single-hand / +755 ± 204 uma hanchan vs `bc49`.
 - **bc49** (`bc49_convformer_m_v3r_m46_full`, human-prior lineage, crowned 2026-08-27): pure behaviour
   cloning on **18,458 Tenhou Houou games** (holdout 1,000), holdout accuracy **0.8059**, 8.05 MB fp32.
   Ratings: **1189.0 ± 7.9** deployment scale (candidate T=0 vs 13 anchors at T=1, n=200/anchor);

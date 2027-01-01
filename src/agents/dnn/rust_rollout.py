@@ -34,12 +34,18 @@ def style_draw(seed: int, prior) -> list:
     return out
 
 
+_PLANE_Q: Optional[float] = None
+
+
 def widen_planes(t: torch.Tensor) -> torch.Tensor:
     """Episode planes -> float32 on their device: uint8 (collect_rust, PLANE_Q grid)
     are dequantised by division (bit-exact with the encoder); float16/32 pass through."""
     if t.dtype == torch.uint8:
-        import riichi_rs
-        return t.float().div_(float(riichi_rs.PLANE_Q))
+        global _PLANE_Q
+        if _PLANE_Q is None:
+            import riichi_rs
+            _PLANE_Q = float(riichi_rs.PLANE_Q)
+        return t.float().div_(_PLANE_Q)
     return t.float()
 
 
@@ -109,7 +115,7 @@ def _m46_key(gen: np.ndarray, slot: np.ndarray, seat: np.ndarray) -> np.ndarray:
     return (gen.astype(np.int64) << (_M46_SLOT_BITS + 2)) | (slot.astype(np.int64) << 2) | seat.astype(np.int64)
 
 
-def _rewrite_m46(games: list, m46: dict) -> None:
+def _rewrite_m46(games: list, m46: dict, strict: bool = True) -> None:
     """exp124: rewrite finished VecEnv episodes (native masks/actions) into the 46-slot space the policy
     acted in. Every step's mask / action / logprob becomes the first-query one; a step whose first query
     declared riichi (or an ambiguous kan) becomes TWO rows -- declare then select, same observation, the
@@ -117,7 +123,10 @@ def _rewrite_m46(games: list, m46: dict) -> None:
     0 on the declare row; returns copied (the trainer's GAE runs on rewards + V). Vectorised over one
     concatenation of all rollout rounds; each episode finds its rows (round order) through a stable sort
     of the per-row (gen, slot, seat) keys (gm["m46_gen"] stamped at drain), and a key block whose length
-    differs from the episode's step count raises instead of mis-aligning."""
+    differs from the episode's step count raises instead of mis-aligning.
+    strict=False (streaming actor): `games` is a subset of the games with rows in the retained rounds, so
+    unmatched rows are expected; with m46["track_ver"] every output row also gets e["actor_ver"], the
+    learner weight version the actor acted with."""
     R = m46["rounds"]
     if not R:
         return
@@ -134,6 +143,8 @@ def _rewrite_m46(games: list, m46: dict) -> None:
     S2 = np.concatenate([r["s2"] for r in r2]) if r2 else np.zeros(0, dtype=np.int64)
     L2 = np.concatenate([r["l2"] for r in r2]) if r2 else np.zeros(0, dtype=np.float32)
     K = np.concatenate([r["key"] for r in R])
+    VER = (np.concatenate([np.full(len(r["key"]), int(r.get("ver", 0)), dtype=np.int64) for r in R])
+           if m46.get("track_ver") else None)
     order = np.argsort(K, kind="stable")
     Ks = K[order]
     eps = [(gm, e) for gm in games for e in gm["episodes"]]
@@ -141,7 +152,7 @@ def _rewrite_m46(games: list, m46: dict) -> None:
                     np.array([int(gm["slot"]) for gm, _ in eps], dtype=np.int64),
                     np.array([int(e["key"][1]) for _, e in eps], dtype=np.int64))
     lo = np.searchsorted(Ks, ekey, "left"); hi = np.searchsorted(Ks, ekey, "right")
-    if int((hi - lo).sum()) != len(K):
+    if strict and int((hi - lo).sum()) != len(K):
         raise RuntimeError(f"collect_rust m46: {len(K) - int((hi - lo).sum())} logged rows never matched a finished episode")
     for (gm, e), a, b in zip(eps, lo.tolist(), hi.tolist()):
         n = len(e["actions"])
@@ -155,6 +166,8 @@ def _rewrite_m46(games: list, m46: dict) -> None:
             e["mask"] = M1[gi]; e["actions"] = S1[gi]; e["old_logprobs"] = L1[gi]
             if has_v:
                 e["values"] = V[gi]
+            if VER is not None:
+                e["actor_ver"] = VER[gi]
             continue
         counts = 1 + two.astype(np.int64)
         src = np.repeat(np.arange(n), counts)
@@ -172,6 +185,128 @@ def _rewrite_m46(games: list, m46: dict) -> None:
         e["rewards"] = rews; e["returns"] = np.asarray(e["returns"])[src]
         if has_v:
             e["values"] = V[gi][src].astype(np.float32)
+        if VER is not None:
+            e["actor_ver"] = VER[gi][src]
+
+
+def _call_retry(fn, *a, **k):
+    """Run a (possibly torch.compile'd) policy call from a background rollout thread. On torch <= 2.8 FX-tracing
+    state is process-global: while the learner thread compiles, a compiled call from another thread raises
+    "...FX to symbolically trace a dynamo-optimized function" BEFORE executing anything (exp126 arm gate,
+    2026-11-03). Wait for the learner's compile to finish and retry; any other error propagates."""
+    import time as _t
+    for i in range(1200):                       # up to ~10 min of learner compiling
+        try:
+            return fn(*a, **k)
+        except RuntimeError as e:
+            if "symbolically trace a dynamo-optimized function" not in str(e):
+                raise
+            _t.sleep(0.5)
+    return fn(*a, **k)
+
+
+def _m46_first_mask(mm, mask: np.ndarray, called: np.ndarray, dim: int) -> np.ndarray:
+    """Build first-step mask of width `dim` (46 for mortal46, 83 for mortal83).
+    For mortal83, slots 46..82 are dedicated to step-2 riichi discards and stay False on step 1."""
+    M1 = mm.first_mask(mask, called)
+    if dim == 46 or M1.shape[1] == dim:
+        return M1
+    out = np.zeros((mask.shape[0], dim), dtype=bool)
+    out[:, :46] = M1[:, :46]
+    return out
+
+
+def _m46_second_mask(mm, mask_fu: np.ndarray, mode_fu: np.ndarray, dim: int) -> np.ndarray:
+    """Build step-2 mask of width `dim` (46 for mortal46, 83 for mortal83).
+    For mortal83, RIICHI_MODE puts legal discards in 46..82 and KAN_MODE puts legal kans in 0..33."""
+    if dim == 46:
+        return mm.second_mask(mask_fu, mode_fu)
+    out = np.zeros((mask_fu.shape[0], dim), dtype=bool)
+    r = mode_fu == mm.RIICHI_MODE
+    k = mode_fu == mm.KAN_MODE
+    if r.any():
+        rm = mm.riichi_mask(mask_fu[r])
+        out[r, 46:83] = rm[:, 46:83] if rm.shape[1] >= 83 else rm[:, :37]
+    if k.any():
+        km = mm.kan_mask(mask_fu[k])
+        out[k, :34] = km[:, :34]
+    return out
+
+
+def _m46_to_native(mm, s1: np.ndarray, s2: np.ndarray, mask: np.ndarray, called: np.ndarray, dim: int) -> np.ndarray:
+    """Map (slot1, slot2) in mortal46/mortal83 back to native action indices.
+    Normalizes mortal83 step-2 riichi slots 46..82 -> 0..36 so it works with both 46- and 83-aware m46_native."""
+    if dim == 46:
+        return mm.to_native(s1, s2, mask, called)
+    s2_46 = np.where(s2 >= 46, s2 - 46, s2)
+    return mm.to_native(s1, s2_46, mask, called)
+
+
+def _is_output_only_mask_net(net) -> bool:
+    """True for nets whose mask enters purely as output masked_fill (safe for --m46_one_forward)."""
+    return (any(c.__name__ in ("ConvFormer46", "ConvFormer46v2") for c in type(net).__mro__)
+            or bool(getattr(net, "output_only_mask", False)))
+
+
+def _m46_round(net, planes, mask, seats, gids, P, S, m46: dict, temperature: float, dev):
+    """One rollout round in the 46/83-slot space (exp124 / v2): first query (+ value), host-side riichi/kan
+    follow-up query, native action mapping, and the per-round record the episode rewrite consumes. Shared by
+    collect_rust and the streaming actor (stream_rollout.py). Returns (native actions, first-query
+    logprobs) -- the latter only feed env.step and are replaced by the episode rewrite."""
+    n = planes.shape[0]
+    mm = m46["mod"]
+    dim = int(m46.get("dim", 46))
+    called = mm.called_from_planes(planes)
+    M1 = _m46_first_mask(mm, mask, called, dim)
+    if not M1.any(axis=1).all():
+        raise ValueError(f"collect_rust m{dim}: a native-legal row has an empty {dim}-slot mask")
+    M1t = torch.from_numpy(M1).to(dev)
+    raw = None
+    if m46["one_fwd"]:
+        allm = torch.ones_like(M1t)
+        if m46["values"]:
+            raw, v = _call_retry(net.forward_with_value, P, S, allm)
+        else:
+            raw, v = _call_retry(net, P, S, allm), None
+        raw_use = raw[:, :dim] if raw.shape[1] != dim else raw
+        logits = raw_use.masked_fill(~M1t, float("-inf"))
+    elif m46["values"]:
+        logits, v = _call_retry(net.forward_with_value, P, S, M1t)
+    else:
+        logits, v = _call_retry(net, P, S, M1t), None
+    idx1, lp1 = _sample_logits(logits, temperature)
+    # one device->host copy per round (idx < 83 is exact in fp32)
+    parts = [idx1.float(), lp1.float()] + ([v.float()] if v is not None else [])
+    host = torch.stack(parts).cpu().numpy()
+    s1 = host[0].astype(np.int64)
+    l1 = host[1].astype(np.float32)
+    v_np = host[2].astype(np.float32) if v is not None else None
+    mode = mm.follow_up_mode(s1, mask)
+    fu = np.nonzero(mode)[0]
+    s2 = np.full(n, -1, dtype=np.int64)
+    M2 = l2 = None
+    if len(fu):            # second query: same observation, only the mask changes (MortalActionSpace)
+        M2 = _m46_second_mask(mm, mask[fu], mode[fu], dim)
+        sel = torch.from_numpy(fu).to(dev)
+        if raw is not None:
+            raw_fu = raw[sel, :dim] if raw.shape[1] != dim else raw[sel]
+            i2, lp2 = _sample_logits(raw_fu.masked_fill(~torch.from_numpy(M2).to(dev), float("-inf")),
+                                     temperature)
+        else:
+            i2, lp2 = _call_retry(net.act, P[sel], S[sel], torch.from_numpy(M2).to(dev),
+                                  temperature=temperature, check=False)
+        s2[fu] = i2.cpu().numpy()
+        l2 = lp2.float().cpu().numpy()
+    acts_np = _m46_to_native(mm, s1, s2, mask, called, dim)   # raises on any illegal mapping
+    pos2 = np.full(n, -1, dtype=np.int64)
+    pos2[fu] = np.arange(len(fu))
+    g = np.asarray(gids, dtype=np.int64)
+    # per-row (gen, slot, seat) key; episodes find their rows by a stable sort at the end
+    key = _m46_key(m46["gen"][g], g, np.asarray(seats, dtype=np.int64))
+    m46["rounds"].append({"M1": M1, "s1": s1, "l1": l1, "pos2": pos2, "M2": M2,
+                          "s2": s2[fu], "l2": l2, "v": v_np, "key": key, "ver": m46.get("ver", 0)})
+    m46["n_rows"] += n; m46["n_fu"] += len(fu)
+    return acts_np, l1
 
 
 def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[List[int]] = None,
@@ -197,8 +332,8 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                 "floor": float(cfg.get("fold_floor", 0.0) or 0.0), "wall": float(cfg.get("fold_floor_wall", 2.0)),
                 "floor_ref": float(cfg.get("fold_floor_ref", 0.01)), "n_legal": 0, "n_raw_above": 0, "raw_p_sum": 0.0}
         variant = "v3r"
-    if variant not in ("v1r", "v3r", "v3s", "v3rh", "v3rg"):
-        raise SystemExit(f"collect_rust: encoder variant {variant!r} not ported (v1r/v3r/v3s/v3rh/v3rg only)")
+    if variant not in ("v1r", "v3r", "v3s", "v3rh", "v3rm", "v3rg"):
+        raise SystemExit(f"collect_rust: encoder variant {variant!r} not ported (v1r/v3r/v3s/v3rh/v3rm/v3rg only)")
     # exp108 separate oracle critic: per observe() round the 319-dim privileged vector of every pending
     # row (VecEnv.oracle_info), indexed per (slot, seed, seat) like the fold log; finished episodes get
     # e["cfeats"] [T, 319] float16. Critic-only — the policy never sees it (see oracle_critic.py).
@@ -234,7 +369,13 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                            True, variant, hanchan=hanchan, max_deals=int(cfg.get("hanchan_max_deals", 24)),
                            houjuu_extra=float(cfg.get("houjuu_extra", 0.0) or 0.0),
                            seat_styles=seat_styles,
-                           houjuu_by_shanten=cfg.get("houjuu_by_shanten"))
+                           houjuu_by_shanten=cfg.get("houjuu_by_shanten"),
+                           max_winds=int(cfg.get("max_winds", 2)),
+                           uma=cfg.get("match_uma"),
+                           point_weight=float(cfg.get("match_point_weight", 1.0)),
+                           sudden_death=bool(cfg.get("sudden_death", False)),
+                           agari_yame=bool(cfg.get("agari_yame", False)),
+                           reward_scale=cfg.get("match_reward_scale"))
     temperature = float(cfg.get("temperature", 1.0))
     q = float(riichi_rs.PLANE_Q)
     dev = torch.device(device)
@@ -298,22 +439,33 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                 plan_arr[seed_index[s], seat] = j
         opp_temp = cfg.get("league_opp_temp")
         opp_temp = temperature if opp_temp is None else float(opp_temp)
-    # exp124: Mortal's 46-slot space (ConvFormer46 = bc49's architecture) on the native VecEnv. The VecEnv
+    # exp124 / v2: Mortal's 46-slot (mortal46) or 83-slot (mortal83) space on the native VecEnv. The VecEnv
     # keeps stepping native indices; masks / sampling / the two-step riichi & kan protocol live host-side
     # (m46_native, equivalence with MortalActionSpace tested) and finished episodes are rewritten into the
-    # 46-slot space after the loop (_rewrite_m46). rollout_values: the value head rides the same forward.
+    # 46/83-slot space after the loop (_rewrite_m46). rollout_values: the value head rides the same forward.
     m46 = None
-    if getattr(net, "action_space", None) == "mortal46":
-        if fold is not None or noise_sigma > 0 or dev_p > 0 or pool or hanchan or oracle is not None or seat_styles:
-            raise SystemExit("collect_rust: the 46-slot space is exclusive with fold / param noise / dev_p / "
-                             "league pools / hanchan / oracle feats / style prior")
+    _aspace = getattr(net, "action_space", None)
+    if _aspace in ("mortal46", "mortal83"):
+        if fold is not None or noise_sigma > 0 or dev_p > 0 or pool or oracle is not None or seat_styles:
+            raise SystemExit(f"collect_rust: the {_aspace} space is exclusive with fold / param noise / dev_p / "
+                             "league pools / oracle feats / style prior")
         from src.agents.dnn import m46_native as _m46
         if k >= (1 << _M46_SLOT_BITS):
             raise SystemExit(f"collect_rust m46: {k} table slots exceed the {_M46_SLOT_BITS}-bit row key")
+        # perf 2026-11-03 (m46_one_forward): the riichi/kan follow-up query sees the SAME observation and only
+        # a narrower mask; ConvFormer46/v2 apply the mask purely as an output masked_fill, so the follow-up can
+        # reuse the first forward's raw logits (one trunk pass per round instead of two; distributionally
+        # identical, RNG stream differs). Nets whose mask enters before the output (ensembles) must not use it.
+        one_fwd = bool(cfg.get("m46_one_forward"))
+        if one_fwd and not _is_output_only_mask_net(net):
+            raise SystemExit(f"collect_rust: m46_one_forward needs output-only masking (ConvFormer46/v2), got {type(net).__name__}")
+        dim = int(getattr(net, "action_dim", 83 if _aspace == "mortal83" else 46))
         m46 = {"mod": _m46, "rounds": [], "values": bool(cfg.get("rollout_values")), "n_rows": 0, "n_fu": 0,
+               "one_fwd": one_fwd, "dim": dim,
                "gen": np.zeros(k, dtype=np.int64)}
     elif cfg.get("rollout_values"):
-        raise SystemExit("collect_rust: --rollout_values is only wired for the 46-slot path (exp124)")
+        raise SystemExit("collect_rust: --rollout_values is only wired for the 46/83-slot path (exp124)")
+    accepts_u8 = bool(getattr(net, "_accepts_uint8_planes", False))
     # perf note 2026-09-09: splitting K over two VecEnvs to overlap the GPU forward
     # with the other env's CPU step was measured 20-30% SLOWER (halved batch per
     # forward, doubled per-round overhead; the forward is only ~30% of a round),
@@ -328,7 +480,9 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
             if n > 0:
                 if not mask.any(axis=1).all():
                     raise ValueError("collect_rust: VecEnv produced a row with no legal actions")
-                P = torch.from_numpy(planes).to(dev).view(n, -1, 34).float().div_(q)
+                P = torch.from_numpy(planes).to(dev).view(n, -1, 34)
+                if not (accepts_u8 and m46 is not None and not pool and noise is None and sdev is None and fold is None):
+                    P = P.float().div_(q)
                 S = torch.from_numpy(scalars).to(dev)
                 M = torch.from_numpy(mask).to(dev)
                 if oracle is not None:
@@ -440,44 +594,7 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                     for i, key in enumerate(zip(g.tolist(), slot_seed[g].tolist(), st.tolist())):
                         log.setdefault(key, []).append((rid, i))
                 elif m46 is not None:
-                    mm = m46["mod"]
-                    called = mm.called_from_planes(planes)
-                    M1 = mm.first_mask(mask, called)
-                    if not M1.any(axis=1).all():
-                        raise ValueError("collect_rust m46: a native-legal row has an empty 46-slot mask")
-                    M1t = torch.from_numpy(M1).to(dev)
-                    if m46["values"]:
-                        logits, v = net.forward_with_value(P, S, M1t)
-                    else:
-                        logits, v = net(P, S, M1t), None
-                    idx1, lp1 = _sample_logits(logits, temperature)
-                    # one device->host copy per round (idx < 46 is exact in fp32)
-                    parts = [idx1.float(), lp1.float()] + ([v.float()] if v is not None else [])
-                    host = torch.stack(parts).cpu().numpy()
-                    s1 = host[0].astype(np.int64)
-                    l1 = host[1].astype(np.float32)
-                    v_np = host[2].astype(np.float32) if v is not None else None
-                    mode = mm.follow_up_mode(s1, mask)
-                    fu = np.nonzero(mode)[0]
-                    s2 = np.full(n, -1, dtype=np.int64)
-                    M2 = l2 = None
-                    if len(fu):            # second query: same observation, only the mask changes (MortalActionSpace)
-                        M2 = mm.second_mask(mask[fu], mode[fu])
-                        sel = torch.from_numpy(fu).to(dev)
-                        i2, lp2 = net.act(P[sel], S[sel], torch.from_numpy(M2).to(dev),
-                                          temperature=temperature, check=False)
-                        s2[fu] = i2.cpu().numpy()
-                        l2 = lp2.float().cpu().numpy()
-                    acts_np = mm.to_native(s1, s2, mask, called)        # raises on any illegal mapping
-                    lps_np = l1                                         # replaced by the episode rewrite
-                    pos2 = np.full(n, -1, dtype=np.int64)
-                    pos2[fu] = np.arange(len(fu))
-                    g = np.asarray(gids, dtype=np.int64)
-                    # per-row (gen, slot, seat) key; episodes find their rows by a stable sort at the end
-                    key = _m46_key(m46["gen"][g], g, np.asarray(seats, dtype=np.int64))
-                    m46["rounds"].append({"M1": M1, "s1": s1, "l1": l1, "pos2": pos2, "M2": M2,
-                                          "s2": s2[fu], "l2": l2, "v": v_np, "key": key})
-                    m46["n_rows"] += n; m46["n_fu"] += len(fu)
+                    acts_np, lps_np = _m46_round(net, planes, mask, seats, gids, P, S, m46, temperature, dev)
                 elif not pool:
                     idx, lp = net.act(P, S, M, temperature=temperature, check=False)   # legality checked on host
                     acts_np, lps_np = idx.cpu().numpy().astype(np.int64), lp.float().cpu().numpy()
@@ -518,18 +635,19 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                             e["ron_cost"] = np.stack([R[r][1][w] for r, w in ent])
             games.extend(new_games)
     collect_rust.last_m46 = None
-    if m46 is not None:
-        _rewrite_m46(games, m46)
-        collect_rust.last_m46 = {"rows": m46["n_rows"], "second_steps": m46["n_fu"],
-                                 "second_rate": m46["n_fu"] / max(m46["n_rows"], 1)}
     if hanchan and cfg.get("hanchan_credit") == "wpure":
-        # exp112: replace the engine's per-deal point deltas + lumped uma by the pure-W telescoping credit
+        # exp112: replace the engine's per-deal point deltas + lumped uma by the pure-W telescoping credit;
+        # MUST run before _rewrite_m46 so gm["deal_ends"] indices still match native step positions.
         from src.agents.dnn.hanchan_credit import PureW, rewrite_wpure
         wmod = collect_rust.__dict__.setdefault("_wpure", {})
         key = cfg.get("hanchan_w_path") or ""
         if key not in wmod:
             wmod[key] = PureW(cfg.get("hanchan_w_path"), device="cpu")
         collect_rust.last_wpure = rewrite_wpure(games, wmod[key], float(cfg.get("gamma", 0.995)))
+    if m46 is not None:
+        _rewrite_m46(games, m46)
+        collect_rust.last_m46 = {"rows": m46["n_rows"], "second_steps": m46["n_fu"],
+                                 "second_rate": m46["n_fu"] / max(m46["n_rows"], 1)}
     episodes, results = [], []
     agg = new_agg()
     lg = {}

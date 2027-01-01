@@ -50,29 +50,91 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from src.agents.dnn.mjai_bridge import MjaiDnnBot, load_policy   # noqa: E402
 
 
+def _default_model_name(ckpt: str) -> str:
+    return "/".join(os.path.normpath(ckpt).split(os.sep)[-2:])
+
+
+def _save_rotate_state(path: str, queue: list[str], next_index: int) -> None:
+    if not path:
+        return
+    import tempfile
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".rotate_state_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"queue": queue, "next_index": int(next_index)}, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
 class State:
-    def __init__(self, ckpt, device, temperature, log_path, name=None):
-        self.ckpt = ckpt
+    def __init__(self, ckpt, device, temperature, log_path, name=None,
+                 rotate_ckpts=None, rotate_state_path=None):
         self.temperature = temperature
-        # human-readable model name shown in MahjongCopilot's model bar:
-        # "<experiment dir>/<file>" unless --name is given
-        self.name = name or "/".join(os.path.normpath(ckpt).split(os.sep)[-2:])
-        self.policy = load_policy(ckpt, device, temperature)
+        self.rotate_state_path = rotate_state_path or ""
+        self.rotate_pool = []
+        self.next_rotate_idx = 0
+        self._prior_decisions = 0
+        rot = [os.path.normpath(p.strip()) for p in (rotate_ckpts or []) if p and p.strip()]
+        if len(rot) >= 2:
+            self.rotate_pool = [(p, _default_model_name(p), load_policy(p, device, temperature)) for p in rot]
+            if self.rotate_state_path and os.path.exists(self.rotate_state_path):
+                try:
+                    raw = json.load(open(self.rotate_state_path, "r", encoding="utf-8"))
+                    saved_q = [os.path.normpath(p) for p in raw.get("queue", [])]
+                    if saved_q == rot:
+                        self.next_rotate_idx = max(0, int(raw.get("next_index", 0)))
+                except Exception:
+                    pass
+            cur_idx = self.next_rotate_idx % len(self.rotate_pool)
+            self.ckpt, self.name, self.policy = self.rotate_pool[cur_idx]
+        else:
+            # human-readable model name shown in MahjongCopilot's model bar:
+            # "<experiment dir>/<file>" unless --name is given
+            self.ckpt = ckpt
+            self.name = name or _default_model_name(ckpt)
+            self.policy = load_policy(ckpt, device, temperature)
         self.bot = MjaiDnnBot(self.policy)
         self.lock = threading.Lock()
         self.log = open(log_path, "a") if log_path else None
         self.started = time.time()
         self.history = []          # decisions of the current kyoku (panel)
+        self.game_overrides = 0
+        self.consecutive_overrides = 0
+        self.total_overrides = 0
         self.games_dir = None
         self.bot.on_game_end = self._write_game
+
+    def select_model_for_new_game(self):
+        if len(self.rotate_pool) < 2:
+            return
+        idx = self.next_rotate_idx % len(self.rotate_pool)
+        self._prior_decisions += self.bot.n_decisions
+        self.ckpt, self.name, self.policy = self.rotate_pool[idx]
+        self.bot = MjaiDnnBot(self.policy)
+        self.bot.on_game_end = self._write_game
+        self.history.clear()
+        self.next_rotate_idx = idx + 1
+        _save_rotate_state(self.rotate_state_path, [p for p, _, _ in self.rotate_pool], self.next_rotate_idx)
 
     def _write_game(self, rec):
         if not self.games_dir:
             return
         os.makedirs(self.games_dir, exist_ok=True)
         path = os.path.join(self.games_dir, f"game_{time.strftime('%Y%m%d_%H%M%S')}_seat{rec['seat']}.json")
-        clean = {**rec, "kyokus": [{**ky, "decisions": [{k: v for k, v in d.items() if k != "_logged"}
-                                                          for d in ky["decisions"]]} for ky in rec["kyokus"]]}
+        clean = {
+            **rec,
+            "model_name": self.name,
+            "ckpt": self.ckpt,
+            "temperature": self.temperature,
+            "kyokus": [{**ky, "decisions": [{k: v for k, v in d.items() if k != "_logged"}
+                                            for d in ky["decisions"]]} for ky in rec["kyokus"]],
+        }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(clean, f, ensure_ascii=False, default=str)
         self.record("game_file", path)
@@ -84,6 +146,14 @@ class State:
             for d in ky["decisions"]:
                 if d["executed"] is not None and not d.get("_logged"):
                     d["_logged"] = True
+                    if d.get("override") is True:
+                        self.game_overrides += 1
+                        self.total_overrides += 1
+                        self.consecutive_overrides += 1
+                    elif d.get("phase") == "turn":
+                        # Do not reset on claim skip: Majsoul AFK auto-skip
+                        # matches bot skip with override=False.
+                        self.consecutive_overrides = 0
                     self.record("decision", {k: v for k, v in d.items() if k != "_logged"})
 
     def snapshot(self):
@@ -183,10 +253,17 @@ def make_handler(state: State):
 
         def do_GET(self):
             if self.path == "/health":
-                self._send(200, {"ok": True, "ckpt": state.ckpt, "model_name": state.name,
-                                 "mode": "greedy" if state.temperature <= 0 else f"sample T={state.temperature:g}",
-                                 "decisions": state.bot.n_decisions,
-                                 "uptime_s": round(time.time() - state.started)})
+                payload = {"ok": True, "ckpt": state.ckpt, "model_name": state.name,
+                           "mode": "greedy" if state.temperature <= 0 else f"sample T={state.temperature:g}",
+                           "decisions": state._prior_decisions + state.bot.n_decisions,
+                           "game_overrides": state.game_overrides,
+                           "consecutive_overrides": state.consecutive_overrides,
+                           "total_overrides": state.total_overrides,
+                           "uptime_s": round(time.time() - state.started)}
+                if state.rotate_pool:
+                    payload["rotate_models"] = [n for _, n, _ in state.rotate_pool]
+                    payload["next_rotate_idx"] = state.next_rotate_idx
+                self._send(200, payload)
             elif self.path == "/last":
                 self._send(200, state.bot.last_decision or {})
             elif self.path == "/state":
@@ -209,12 +286,18 @@ def make_handler(state: State):
                     if self.path == "/start":
                         seat = int(body["seat"])
                         state.flush_decisions()
+                        state.select_model_for_new_game()
+                        state.game_overrides = 0
+                        state.consecutive_overrides = 0
                         state.bot.start_game(seat)
-                        state.record("start", body)
-                        self._send(200, {"ok": True, "seat": seat})
+                        state.record("start", {**body, "model_name": state.name, "ckpt": state.ckpt})
+                        self._send(200, {"ok": True, "seat": seat, "model_name": state.name})
                     elif self.path == "/react":
                         msg = body["msg"]
                         state.record("in", msg)
+                        if msg.get("type") == "start_game":
+                            state.game_overrides = 0
+                            state.consecutive_overrides = 0
                         if msg.get("type") == "start_kyoku":
                             state.history.clear()
                         r = state.bot.react(msg)
@@ -225,6 +308,9 @@ def make_handler(state: State):
                     elif self.path == "/react_batch":
                         msgs = body["msgs"]
                         state.record("in_batch", msgs)
+                        if any(m.get("type") == "start_game" for m in msgs):
+                            state.game_overrides = 0
+                            state.consecutive_overrides = 0
                         if any(m.get("type") == "start_kyoku" for m in msgs):
                             state.history.clear()
                         r = state.bot.react_batch(msgs)
@@ -242,7 +328,11 @@ def make_handler(state: State):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--ckpt", default=None)
+    ap.add_argument("--rotate-ckpts", default="",
+                    help="Comma-separated checkpoints to alternate on every new game (POST /start)")
+    ap.add_argument("--rotate-state", default="",
+                    help="Optional JSON file persisting per-game rotation next_index across restarts")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--device", default="cpu")
@@ -254,13 +344,18 @@ def main():
     ap.add_argument("--games-dir", default=None,
                     help="per-game JSON records (default: <log dir>/games)")
     a = ap.parse_args()
+    rotate_list = [p.strip() for p in a.rotate_ckpts.split(",") if p.strip()]
+    ckpt = a.ckpt or (rotate_list[0] if rotate_list else None)
+    if not ckpt:
+        ap.error("one of --ckpt or --rotate-ckpts is required")
     torch.set_num_threads(2)
     if a.log:
         os.makedirs(os.path.dirname(a.log), exist_ok=True)
-    state = State(a.ckpt, a.device, a.temperature, a.log, a.name)
+    state = State(ckpt, a.device, a.temperature, a.log, a.name,
+                  rotate_ckpts=rotate_list, rotate_state_path=a.rotate_state)
     state.games_dir = a.games_dir or (os.path.join(os.path.dirname(a.log), "games") if a.log else None)
     srv = ThreadingHTTPServer((a.host, a.port), make_handler(state))
-    print(f"[serve_mjai_bot] {state.name} ({a.ckpt}) on http://{a.host}:{a.port}  log={a.log}  games={state.games_dir}", flush=True)
+    print(f"[serve_mjai_bot] {state.name} ({state.ckpt}) rotate={len(state.rotate_pool)} on http://{a.host}:{a.port}  log={a.log}  games={state.games_dir}", flush=True)
     srv.serve_forever()
 
 

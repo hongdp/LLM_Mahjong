@@ -34,9 +34,16 @@ DISCARD, RIICHI, CHI, PON, KAN, RON, TSUMO, SKIP = (
 DISCARD0, RIICHI0, KYUUSHU = _ID["discard0"], _ID["riichi0"], _ID["kyuushu"]
 FIVES = np.array([4, 13, 22], dtype=np.int64)          # 5m, 5p, 5s key tiles
 DIM = _ma.MORTAL_ACTION_DIM
+DIM83 = _ma.MORTAL83_ACTION_DIM
+RIICHI_OFFSET = DIM
 LAST_DISCARD_PLANE = 13
 
 RIICHI_MODE, KAN_MODE = 1, 2
+
+
+def _check_dim(action_dim: int) -> None:
+    if action_dim not in (DIM, DIM83):
+        raise ValueError(f"unsupported action_dim={action_dim}; expected {DIM} or {DIM83}")
 
 
 def _blk(M: np.ndarray, t: int) -> np.ndarray:
@@ -62,10 +69,11 @@ def _chi_keys(called: np.ndarray):
     return out
 
 
-def first_mask(M: np.ndarray, called: np.ndarray) -> np.ndarray:
-    """native [n,374] bool -> 46-slot first-step mask [n,46]."""
+def first_mask(M: np.ndarray, called: np.ndarray, action_dim: int = DIM) -> np.ndarray:
+    """native [n,374] bool -> 46-slot (or 83-slot with 46..82 False) first-step mask."""
+    _check_dim(action_dim)
     n = M.shape[0]
-    out = np.zeros((n, DIM), dtype=bool)
+    out = np.zeros((n, action_dim), dtype=bool)
     out[:, :T] = _blk(M, DISCARD)
     out[:, 34:37] = _blk(M, DISCARD0)[:, FIVES]
     out[:, _ma.IDX_RIICHI] = _blk(M, RIICHI).any(1) | _blk(M, RIICHI0).any(1)
@@ -82,15 +90,18 @@ def first_mask(M: np.ndarray, called: np.ndarray) -> np.ndarray:
     return out
 
 
-def riichi_mask(M: np.ndarray) -> np.ndarray:
-    out = np.zeros((M.shape[0], DIM), dtype=bool)
-    out[:, :T] = _blk(M, RIICHI)
-    out[:, 34:37] = _blk(M, RIICHI0)[:, FIVES]
+def riichi_mask(M: np.ndarray, action_dim: int = DIM) -> np.ndarray:
+    _check_dim(action_dim)
+    off = RIICHI_OFFSET if action_dim == DIM83 else 0
+    out = np.zeros((M.shape[0], action_dim), dtype=bool)
+    out[:, off:off + T] = _blk(M, RIICHI)
+    out[:, off + 34:off + 37] = _blk(M, RIICHI0)[:, FIVES]
     return out
 
 
-def kan_mask(M: np.ndarray) -> np.ndarray:
-    out = np.zeros((M.shape[0], DIM), dtype=bool)
+def kan_mask(M: np.ndarray, action_dim: int = DIM) -> np.ndarray:
+    _check_dim(action_dim)
+    out = np.zeros((M.shape[0], action_dim), dtype=bool)
     out[:, :T] = _blk(M, KAN)
     return out
 
@@ -105,15 +116,16 @@ def follow_up_mode(slot1: np.ndarray, M: np.ndarray) -> np.ndarray:
     return mode
 
 
-def second_mask(M: np.ndarray, mode: np.ndarray) -> np.ndarray:
-    """rows with mode != 0 only: [m, 46]."""
-    out = np.zeros((M.shape[0], DIM), dtype=bool)
+def second_mask(M: np.ndarray, mode: np.ndarray, action_dim: int = DIM) -> np.ndarray:
+    """rows with mode != 0 only: [m, 46] or [m, 83]."""
+    _check_dim(action_dim)
+    out = np.zeros((M.shape[0], action_dim), dtype=bool)
     r = mode == RIICHI_MODE
     k = mode == KAN_MODE
     if r.any():
-        out[r] = riichi_mask(M[r])
+        out[r] = riichi_mask(M[r], action_dim=action_dim)
     if k.any():
-        out[k] = kan_mask(M[k])
+        out[k] = kan_mask(M[k], action_dim=action_dim)
     return out
 
 
@@ -152,10 +164,10 @@ def to_native(slot1: np.ndarray, slot2: np.ndarray, M: np.ndarray, called: np.nd
         out[sel] = KAN * T + slot2[sel]
     ri = s == _ma.IDX_RIICHI
     if ri.any():
-        s2 = slot2
+        s2 = np.where(slot2 >= RIICHI_OFFSET, slot2 - RIICHI_OFFSET, slot2)
         p = ri & (s2 >= 0) & (s2 < T)
         out[p] = RIICHI * T + s2[p]
-        q = ri & (s2 >= 34)
+        q = ri & (s2 >= 34) & (s2 < 37)
         out[q] = RIICHI0 * T + FIVES[s2[q] - 34]
     bad = (out < 0) | ~M[r, np.clip(out, 0, M.shape[1] - 1)]
     if bad.any():

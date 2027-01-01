@@ -43,6 +43,11 @@ pub struct MatchState {
     pub start_dealer: usize,
     pub n: usize,
     pub max_deals: usize,
+    pub max_winds: usize,
+    pub uma: [i64; 4],
+    pub point_weight: f64,
+    pub sudden_death: bool,
+    pub agari_yame: bool,
     pub done: bool,
     pub busted: bool,
 }
@@ -56,7 +61,34 @@ pub fn rank_order(points: &[i64; 4], start_dealer: usize) -> [usize; 4] {
 
 impl MatchState {
     pub fn new(max_deals: usize) -> Self {
-        MatchState { points: [25000; 4], dealer: 0, rw: 0, honba: 0, kyotaku: 0, start_dealer: 0, n: 0, max_deals, done: false, busted: false }
+        Self::new_with_config(max_deals, 2, UMA, 1.0, false, false)
+    }
+
+    pub fn new_with_config(
+        max_deals: usize,
+        max_winds: usize,
+        uma: [i64; 4],
+        point_weight: f64,
+        sudden_death: bool,
+        agari_yame: bool,
+    ) -> Self {
+        MatchState {
+            points: [25000; 4],
+            dealer: 0,
+            rw: 0,
+            honba: 0,
+            kyotaku: 0,
+            start_dealer: 0,
+            n: 0,
+            max_deals,
+            max_winds: max_winds.max(1),
+            uma,
+            point_weight,
+            sudden_death,
+            agari_yame,
+            done: false,
+            busted: false,
+        }
     }
 
     /// Context for the next deal: (dealer, round_wind_idx, points, kyotaku).
@@ -110,20 +142,41 @@ impl MatchState {
             self.done = true;
             return;
         }
+        let all_last = self.rw >= self.max_winds
+            || (self.rw == self.max_winds - 1 && self.dealer == (self.start_dealer + 3) % 4);
+        let limit_rw = self.max_winds + if self.sudden_death { 1 } else { 0 };
         if dealer_won || (is_draw && dealer_tenpai_at_draw) {
+            if self.agari_yame && all_last
+                && rank_order(&self.points, self.start_dealer)[0] == dealer
+                && self.points[dealer] >= 30000
+            {
+                self.done = true;
+                return;
+            }
+            if self.sudden_death && self.rw >= self.max_winds && self.points.iter().any(|&p| p >= 30000) {
+                self.done = true;
+                return;
+            }
             self.honba += 1;
         } else {
             self.honba = if is_draw { self.honba + 1 } else { 0 };
+            if self.sudden_death && self.rw >= self.max_winds && self.points.iter().any(|&p| p >= 30000) {
+                self.done = true;
+                return;
+            }
             self.dealer = (self.dealer + 1) % 4;
             if self.dealer == self.start_dealer {
-                if self.rw >= 1 {
+                let next_rw = self.rw + 1;
+                if next_rw >= self.max_winds
+                    && !(self.sudden_death && next_rw < limit_rw && self.points.iter().all(|&p| p < 30000))
+                {
                     self.done = true;
                     return;
                 }
-                self.rw += 1;
+                self.rw = next_rw;
             }
         }
-        if self.rw >= 2 || self.n >= self.max_deals {
+        if self.rw >= limit_rw || self.n >= self.max_deals {
             self.done = true;
         }
     }
@@ -141,7 +194,8 @@ impl MatchState {
         }
         let mut uma_points = [0i64; 4];
         for s in 0..4 {
-            uma_points[s] = final_points[s] - 25000 + UMA[placements[s] - 1];
+            let raw_scaled = ((final_points[s] - 25000) as f64 * self.point_weight).round() as i64;
+            uma_points[s] = raw_scaled + self.uma[placements[s] - 1];
         }
         MatchResult { final_points, placements, uma_points, busted: self.busted, n_deals: self.n }
     }

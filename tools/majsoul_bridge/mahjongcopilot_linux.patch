@@ -1,0 +1,402 @@
+diff --git a/bot/factory.py b/bot/factory.py
+index 47d8b2f..2feac7b 100644
+--- a/bot/factory.py
++++ b/bot/factory.py
+@@ -2,12 +2,12 @@
+ from common.settings import Settings
+ from common.utils import Folder, sub_file
+ from .bot import Bot, GameMode
+-from .local.bot_local import BotMortalLocal
+ from .mjapi.bot_mjapi import BotMjapi
+ from .akagiot.bot_akagiot import BotAkagiOt
++from .llmmahjong.bot_llmmahjong import BotLlmMahjong  # LLM_Mahjong
+ 
+ 
+-MODEL_TYPE_STRINGS = ["Local", "AkagiOT", "MJAPI"]
++MODEL_TYPE_STRINGS = ["Local", "AkagiOT", "MJAPI", "LLM_Mahjong"]
+ 
+ 
+ def get_bot(settings:Settings) -> Bot:
+@@ -15,6 +15,7 @@ def get_bot(settings:Settings) -> Bot:
+     
+     match settings.model_type:
+         case "Local":   
++            from .local.bot_local import BotMortalLocal  # lazy-imported BotMortalLocal
+             model_files:dict = {
+                 GameMode.MJ4P: sub_file(Folder.MODEL, settings.model_file),
+                 GameMode.MJ3P: sub_file(Folder.MODEL, settings.model_file_3p)
+@@ -24,6 +25,8 @@ def get_bot(settings:Settings) -> Bot:
+             bot = BotAkagiOt(settings.akagi_ot_url, settings.akagi_ot_apikey)
+         case "MJAPI":
+             bot = BotMjapi(settings)
++        case "LLM_Mahjong":
++            bot = BotLlmMahjong(settings.llmmahjong_url)
+         case _:
+             raise ValueError(f"Unknown model type: {settings.model_type}")
+ 
+diff --git a/bot_manager.py b/bot_manager.py
+index b1c6ee5..d1efd3a 100644
+--- a/bot_manager.py
++++ b/bot_manager.py
+@@ -365,13 +365,19 @@ class BotManager:
+             if liqi_method in METHODS_TO_IGNORE:
+                 ...
+             
+-            elif (liqi_type, liqi_method) == (liqi.MsgType.RES, liqi.LiqiMethod.oauth2Login):
+-                # lobby login msg
+-                if self.lobby_flow_id is None:  # record first time in lobby
+-                    LOGGER.info("Lobby oauth2Login msg: %s", liqimsg)
+-                    LOGGER.info("Lobby login done. lobby flow ID = %s", msg.flow_id)                   
++            elif liqi_type == liqi.MsgType.RES and liqi_method in (
++                liqi.LiqiMethod.oauth2Login,
++                liqi.LiqiMethod.login,
++                liqi.LiqiMethod.emailLogin,
++            ):
++                # lobby login msg (error-checked; avoid logging tokens/full payload)
++                err_obj = (liqimsg.get("data") or {}).get("error")
++                if err_obj:
++                    LOGGER.warning("Lobby login error (%s): %s", liqi_method, err_obj.get("code") if isinstance(err_obj, dict) else err_obj)
++                elif self.lobby_flow_id is None:  # record first time in lobby
++                    LOGGER.info("Lobby login done (%s). lobby flow ID = %s", liqi_method, msg.flow_id)
+                     self.lobby_flow_id = msg.flow_id
+-                    self.automation.on_lobby_login(liqimsg)                    
++                    self.automation.on_lobby_login(liqimsg)
+                 else:
+                     LOGGER.warning("Lobby flow exists %s, ignoring new lobby flow %s", self.lobby_flow_id, msg.flow_id)
+             
+diff --git a/common/settings.py b/common/settings.py
+index 397a277..6d408c2 100644
+--- a/common/settings.py
++++ b/common/settings.py
+@@ -46,6 +46,7 @@ class Settings:
+         self.mjapi_secret:str = self._get_value("mjapi_secret", "")
+         self.mjapi_models:list = self._get_value("mjapi_models",[])
+         self.mjapi_model_select:str = self._get_value("mjapi_model_select","baseline")
++        self.llmmahjong_url:str = self._get_value("llmmahjong_url", "http://127.0.0.1:8765")  # LLM_Mahjong
+         
+         # Automation settings
+         self.enable_automation:bool = self._get_value("enable_automation", False, self.valid_bool)
+diff --git a/common/utils.py b/common/utils.py
+index 6a6f71b..184ee33 100644
+--- a/common/utils.py
++++ b/common/utils.py
+@@ -175,7 +175,7 @@ def is_certificate_installed(cert_file:str) -> tuple[bool, str]:
+             cmd = ['security', 'find-certificate', '-c', serial_number, '/Library/Keychains/System.keychain']
+             store_found_phrase = 'attributes:'
+         else:   # unsupported platform
+-            return False
++            return False, "unsupported platform"
+         args = sub_run_args()
+         result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
+         # Check if the command output indicates the certificate was found
+diff --git a/game/automation.py b/game/automation.py
+index 1646498..c7c6935 100644
+--- a/game/automation.py
++++ b/game/automation.py
+@@ -793,20 +793,96 @@ class Automation:
+         self._task.start_action_steps(self._end_game_iter(), None)
+         return True
+         
++    def _safe_load_vp_rgb(self, png_bytes: bytes | None):
++        if not png_bytes:
++            return None
++        try:
++            import io
++            from PIL import Image
++            return Image.open(io.BytesIO(png_bytes)).convert("RGB")
++        except Exception:
++            return None
++
++    def _px(self, im, ref_x: int, ref_y: int) -> tuple[int, int, int]:
++        iw, ih = im.size
++        x = min(iw - 1, max(0, int(round(iw * ref_x / 1280))))
++        y = min(ih - 1, max(0, int(round(ih * ref_y / 720))))
++        return im.getpixel((x, y))
++
++    def _is_shop_screen(self, im) -> bool:
++        if im is None:
++            return False
++        hdr1 = self._px(im, 70, 48)
++        hdr2 = self._px(im, 220, 48)
++        s_tr = self._px(im, 1240, 55)
++        s_m1 = self._px(im, 400, 48)
++        s_m2 = self._px(im, 600, 60)
++        return (
++            hdr1[0] > 175 and hdr1[1] > 135 and hdr1[2] < 170
++            and hdr2[0] > 175 and hdr2[1] > 135 and hdr2[2] < 170
++            and max(s_tr) < 65 and max(s_m1) < 65 and max(s_m2) < 65
++        )
++
++    def _is_lobby_bottom_bar(self, im) -> bool:
++        if im is None:
++            return False
++        gear = self._px(im, 1240, 55)
++        shop_roof = self._px(im, 1150, 650)
++        neko = self._px(im, 1180, 650)
++        return (
++            gear[0] > 180 and gear[1] > 150 and gear[2] > 110
++            and shop_roof[0] > 170 and shop_roof[1] < 100
++            and neko[0] > 190 and neko[1] > 180 and neko[2] > 160
++        )
++
++    def _is_gameover_ok_button(self, im) -> bool:
++        if im is None or self._is_shop_screen(im) or self._is_lobby_bottom_bar(im):
++            return False
++        hits = 0
++        for ref_x in (1100, 1145, 1190, 1235):
++            for ref_y in (640, 680):
++                r, g, b = self._px(im, ref_x, ref_y)
++                if r > 220 and g > 185 and b < 145 and (r - b) > 70:
++                    hits += 1
++        return hits >= 6
++
+     def _end_game_iter(self) -> Iterator[ActionStep]:
+-        # generate action steps for exiting a match until main menu tested
+-        while True:
++        # Wait for post-game tally animation before any click, and guard against Shop misclicks
++        yield ActionStepDelay(random.uniform(4.0, 5.5))
++        lobby_bar_hits = 0
++        for _ in range(25):
+             res, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
+             if res:     # stop on main menu
+                 LOGGER.debug("Visual sees main menu with diff %.1f", diff)
+                 self.ui_state = UiState.MAIN_MENU
+-                break
+-            
+-            yield ActionStepDelay(random.uniform(2,3))
+-            
+-            x,y = Positions.GAMEOVER[0]
+-            for step in self.steps_randomized_move_click(x,y):
++                return
++
++            png = self.executor.screen_shot()
++            im = self._safe_load_vp_rgb(png)
++            if self._is_shop_screen(im):
++                LOGGER.warning("Detected Shop screen during end_game; stopping clicks immediately to avoid mispurchase.")
++                return
++            if self._is_lobby_bottom_bar(im):
++                lobby_bar_hits += 1
++                LOGGER.warning(
++                    "Lobby/room bottom bar visible during end_game (not MAIN_MENU yet, diff=%.1f, hit %d/3); skipping GAMEOVER[0].",
++                    diff,
++                    lobby_bar_hits,
++                )
++                if lobby_bar_hits >= 3:
++                    return
++                yield ActionStepDelay(2.0)
++                continue
++
++            if self._is_gameover_ok_button(im):
++                x, y = (14.62, 8.25)  # exact center (1170, 660) of Confirm button
++            else:
++                x, y = (2.5, 4.5)  # harmless empty background spot to advance animations
++            for step in self.steps_randomized_move_click(x, y):
+                 yield step
++            yield ActionStepDelay(random.uniform(2.0, 3.0))
++
++        LOGGER.warning("end_game_iter reached max_iters (25) without matching MAIN_MENU; stopping safely.")
+             
+     def automate_join_game(self):
+         """ Automate join next game """
+diff --git a/game/browser.py b/game/browser.py
+index ac8a0ee..82abee4 100644
+--- a/game/browser.py
++++ b/game/browser.py
+@@ -4,6 +4,7 @@ import time
+ import threading
+ import queue
+ import os
++import sys
+ 
+ from io import BytesIO
+ from playwright._impl._errors import TargetClosedError
+@@ -96,8 +97,12 @@ class GameBrowser:
+                 try:
+                     # Initilize browser
+                     chromium = playwright.chromium
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--ignore-certificate-errors", "--disable-quic"] if sys.platform.startswith("linux") else []
++                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
+                     self.context = chromium.launch_persistent_context(
+                         user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
++                        executable_path=_exec_path,
++                        ignore_https_errors=sys.platform.startswith("linux"),
+                         headless=False,
+                         viewport={'width': self.width, 'height': self.height},
+                         proxy=proxy_object,
+@@ -106,7 +111,8 @@ class GameBrowser:
+                             "--noerrdialogs",
+                             "--no-sandbox",
+                             disable_extensions_except_args,
+-                            load_extension_args
++                            load_extension_args,
++                            *_linux_gl,
+                         ]
+                     )
+                 except Exception as e:
+@@ -116,13 +122,17 @@ class GameBrowser:
+                 try:
+                     # Initilize browser
+                     chromium = playwright.chromium
++                    _linux_gl = ["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-webgl", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--ignore-certificate-errors", "--disable-quic"] if sys.platform.startswith("linux") else []
++                    _exec_path = os.environ.get("MC_CHROME_EXEC") or None
+                     self.context = chromium.launch_persistent_context(
+                         user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
++                        executable_path=_exec_path,
++                        ignore_https_errors=sys.platform.startswith("linux"),
+                         headless=False,
+                         viewport={'width': self.width, 'height': self.height},
+                         proxy=proxy_object,
+                         ignore_default_args=["--enable-automation"],
+-                        args=["--noerrdialogs", "--no-sandbox"]
++                        args=["--noerrdialogs", "--no-sandbox", *_linux_gl]
+                     )
+                 except Exception as e:
+                     LOGGER.error('Error launching the browser: %s', e, exc_info=True)
+@@ -130,7 +140,7 @@ class GameBrowser:
+ 
+             try:
+                 self.page = self.context.new_page()
+-                self.page.goto(url)
++                self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
+             except Exception as e:
+                 LOGGER.error('Error opening page. Check if certificate is installed. \n%s',e)
+ 
+diff --git a/game/game_state.py b/game/game_state.py
+index 4e9beef..11084c9 100644
+--- a/game/game_state.py
++++ b/game/game_state.py
+@@ -539,14 +539,17 @@ class GameState:
+         
+         # LiqiAction.Hule -> MJAI END_KYOKU
+         elif liqi_data_name in LiqiAction.Hule:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.NoTile -> MJAI END_KYOKU
+         elif liqi_data_name == LiqiAction.NoTile:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.LiuJu -> MJAI END_KYOKU
+         elif liqi_data_name == LiqiAction.LiuJu:
++            self._llm_forward_end_kyoku(liqi_data_name, liqi_data_data)
+             return self.ms_end_kyoku()
+ 
+         # LiqiAction.MJStart: once at new game start 
+@@ -558,6 +561,13 @@ class GameState:
+             LOGGER.warning('Unknown liqi_data name %s', liqi_data_name)
+             return None
+         
++    def _llm_forward_end_kyoku(self, name, data):
++        """ LLM_Mahjong: forward the liqi round result to the bot (for logging)"""
++        try:
++            self.mjai_bot.react({'type': 'end_kyoku', 'liqi_name': name, 'liqi_data': data})
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning('end_kyoku forward failed: %s', e)
++
+     def ms_end_kyoku(self) -> dict | None:
+         """ End kyoku and get None as reaction"""
+         self.mjai_pending_input_msgs = []
+@@ -575,6 +585,10 @@ class GameState:
+         if 'result' in liqi_data:
+             # process end result
+             pass
++        try:    # LLM_Mahjong: forward final result to the bot (for logging)
++            self.mjai_bot.react({'type': 'end_game', 'liqi_data': liqi_data})
++        except Exception as e:  # noqa: BLE001
++            LOGGER.warning('end_game forward failed: %s', e)
+         
+         # self.mjai_pending_input_msgs.append(
+         #     {
+diff --git a/liqi.py b/liqi.py
+index 749824a..34e5118 100644
+--- a/liqi.py
++++ b/liqi.py
+@@ -32,6 +32,8 @@ class LiqiMethod:
+     fetchAccountActivityData    = '.lq.Lobby.fetchAccountActivityData'
+     fetchServerTime             = '.lq.Lobby.fetchServerTime'
+     oauth2Login                 = '.lq.Lobby.oauth2Login'
++    login                       = '.lq.Lobby.login'
++    emailLogin                  = '.lq.Lobby.emailLogin'
+     checkNetworkDelay           = '.lq.FastTest.checkNetworkDelay'
+     syncGame                    = '.lq.FastTest.syncGame'
+     finishSyncGame              = '.lq.FastTest.finishSyncGame'
+diff --git a/mitm.py b/mitm.py
+index 3fa23d2..9bd66a1 100644
+--- a/mitm.py
++++ b/mitm.py
+@@ -1,3 +1,6 @@
++import sys
++import socket
++import time
+ """ Mitm proxy server for intercepting data to/from the game server"""
+ import threading
+ import asyncio
+@@ -124,6 +127,10 @@ class MitmController:
+         self.proxy_port = port
+         self.upstream_proxy = upstream_proxy
+         self.mode = mode
++        if mode in (HTTP, SOCKS5):
++            self.proxy_str = f"{mode}://127.0.0.1:{port}"
++        else:
++            raise ValueError(f"Unsupported mitm mode: {mode}")
+         # Start thread
+         self.mitm_thread = threading.Thread(
+             name="MitmThread",
+@@ -131,6 +138,13 @@ class MitmController:
+             daemon=True
+         )
+         self.mitm_thread.start()
++        deadline = time.time() + 5.0
++        while time.time() < deadline:
++            try:
++                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
++                    break
++            except OSError:
++                time.sleep(0.05)
+     
+     def _run_mitm_task(self):
+         """Thread target: this runs the event loop for the async part."""
+@@ -146,6 +160,7 @@ class MitmController:
+         if self.mode==HTTP:
+             if self.upstream_proxy:
+                 opts = options.Options(
++                    listen_host="127.0.0.1",
+                     listen_port=self.proxy_port,
+                     confdir=str(self.mitm_config_folder),
+                     mode=[f"upstream:{self.upstream_proxy}"],
+@@ -153,12 +168,14 @@ class MitmController:
+                 up_log_str = f" (upstream_proxy={self.upstream_proxy})"
+             else:
+                 opts = options.Options(
++                    listen_host="127.0.0.1",
+                     listen_port=self.proxy_port,
+                     confdir=str(self.mitm_config_folder),
+                 )
+             self.proxy_str = f"{HTTP}://{ip_port}"
+         elif self.mode==SOCKS5:
+             opts = options.Options(
++                listen_host="127.0.0.1",
+                 listen_port=self.proxy_port,
+                 confdir=str(self.mitm_config_folder),
+                 mode=[SOCKS5],
+@@ -172,6 +189,9 @@ class MitmController:
+             with_termlog=False,
+             with_dumper=False,
+         )
++        # pass large bodies through without buffering (game wasm.gz is gzip-encoded, 46MB decoded)
++        # http2=False avoids mitmproxy 10.2.4 client-disconnect failures on wss:// gateway upgrades
++        self.dump_master.options.update(stream_large_bodies="1m", http2=False)
+         try:
+             LOGGER.info("Starting mitm server%s, proxy=%s", up_log_str, self.proxy_str)
+             self.dump_master.addons.add(self.ws_data_addon)
+@@ -211,6 +231,9 @@ class MitmController:
+         if not utils.wait_for_file(self.cert_file, timeout):
+             LOGGER.error("MITM certificate not found: %s", self.cert_file)
+             return False
++        if sys.platform.startswith("linux"):
++            LOGGER.info("Linux Playwright uses ignore_https_errors=True; skipping host root CA install (%s)", self.cert_file)
++            return True
+         res, text = utils.is_certificate_installed(self.cert_file)
+         if res:
+             LOGGER.info("MITM certificate already installed: %s", self.cert_file)

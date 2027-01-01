@@ -32,6 +32,8 @@ import re
 from typing import Dict, List, Optional, Tuple
 
 MORTAL_ACTION_DIM = 46
+MORTAL83_ACTION_DIM = 83
+IDX_RIICHI_SELECT_OFFSET = MORTAL_ACTION_DIM  # slots 46..82 = step-2 riichi discards
 
 IDX_RIICHI = 37
 IDX_CHI_LOW, IDX_CHI_MID, IDX_CHI_HIGH = 38, 39, 40
@@ -150,6 +152,33 @@ def legal_mask_46(actions: List[str], *, at_kan_select: bool = False,
         if not mask[s]:
             mask[s] = True
             lookup[s] = a
+    return mask, lookup
+
+
+def legal_mask_83(actions: List[str], *, at_kan_select: bool = False,
+                  at_riichi_select: bool = False
+                  ) -> Tuple[List[bool], Dict[int, str]]:
+    """(mask, slot -> action XML) over the 83-slot mortal83 space.
+
+    Slots 0..45 match `legal_mask_46` identically (including step-2 kan select
+    on 0..33). Step-2 riichi select moves exclusively to slots 46..82 (46..79
+    plain discards 0..33, 80..82 red fives 5m/5p/5s), leaving 0..45 False.
+    """
+    mask = [False] * MORTAL83_ACTION_DIM
+    lookup: Dict[int, str] = {}
+    if at_riichi_select:
+        for a in actions:
+            s = action_to_slot(a, at_riichi_select=True)
+            if s is None or not (0 <= s < 37):
+                continue
+            s83 = IDX_RIICHI_SELECT_OFFSET + s
+            if not mask[s83]:
+                mask[s83] = True
+                lookup[s83] = a
+        return mask, lookup
+    m46, lookup = legal_mask_46(actions, at_kan_select=at_kan_select,
+                                at_riichi_select=False)
+    mask[:MORTAL_ACTION_DIM] = m46
     return mask, lookup
 
 

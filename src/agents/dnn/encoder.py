@@ -51,6 +51,9 @@ N_SCALARS_V3 = N_SCALARS + 4 + 4 + 1        # + riichi turn x4, discard count x4
 # only match context v3 scalars were missing (points/kyotaku/wind/dealer
 # are already in s[0..17]); honba lives driver-side, read via getattr
 N_SCALARS_V3H = N_SCALARS_V3 + 3
+# v3rm (exp138): format-agnostic match-context scalars appended after v3r's 29:
+# [rounds_remaining/8, is_all_last, min(honba/8, 1), is_tonpu, my_rank/3, gap_above/25k, gap_below/25k]
+N_SCALARS_V3M = N_SCALARS_V3 + 7
 # exp116 v3rg: v3r + genbutsu plane (vs every riichi opponent, only while >= 1 opponent is in riichi and the seat is
 # not) + own-shanten one-hot (tenpai / 1 / 2+, same gate). Rust encoder v3rg is bit-identical (tests/test_rust_encoder_parity.py).
 # v3s (exp89 style-conditioned population): v3r + [tau_d / 8, tau_a] of this
@@ -107,6 +110,7 @@ VARIANT_SHAPE = {                            # encoder variant -> (planes, scala
     "v3": (N_PLANES_V3, N_SCALARS_V3), "v3r": (N_PLANES_V3R, N_SCALARS_V3),
     "v3r2": (N_PLANES_V3R2, N_SCALARS_V3),
     "v3rh": (N_PLANES_V3R, N_SCALARS_V3H),
+    "v3rm": (N_PLANES_V3R, N_SCALARS_V3M),
     "v3rg": (N_PLANES_V3RG, N_SCALARS_V3G),
     "v3s": (N_PLANES_V3R, N_SCALARS_V3S),      # exp89 style-conditioned (v3r + 2 style scalars)
     "v3rf": (N_PLANES_V3R, N_SCALARS_V3F),     # exp103 fold option (v3r + in_fold_mode scalar)
@@ -131,10 +135,11 @@ def variant_of_arch(arch: str) -> str:
     # shadow the real one under endswith (exp46-C: v3r opponents read as v1)
     arch = re.sub(r"_oc$", "", arch)          # exp67 oracle-critic suffix is not an encoder marker
     arch = re.sub(r"_aux$", "", arch)         # exp69 auxiliary-head suffix is not an encoder marker
+    arch = re.sub(r"_b\d+$", "", arch)        # ConvFormer46v2 bucket-count suffix ('_b21')
     arch = re.sub(r"_m\d+$", "", arch)
     if arch.startswith("mortal_full"):
         return "mortal_v3_pure" if "_pure" in arch else "mortal_v3"
-    for suf, v in (("_v4", "v4"), ("_v3rg", "v3rg"), ("_v3rh", "v3rh"), ("_v3rfl", "v3rf"), ("_v3rf", "v3rf"), ("_v3r", "v3r"),
+    for suf, v in (("_v4", "v4"), ("_v3rg", "v3rg"), ("_v3rh", "v3rh"), ("_v3rm", "v3rm"), ("_v3rfl", "v3rf"), ("_v3rf", "v3rf"), ("_v3r", "v3r"),
                    ("_v3", "v3"), ("_ro", "v1ro"), ("_rh", "v1rh"), ("_r", "v1r")):
         if arch.endswith(suf):
             return v
@@ -406,6 +411,30 @@ def encode_state(table, player_id: int,
         ex[1] = min(getattr(table, "honba", 0) / 8.0, 1.0)
         ex[2] = 1.0 if (table.round_wind_idx >= 1
                         and getattr(table, "round_number", 1) >= 4) else 0.0
+        return (torch.from_numpy(np.concatenate([P, _red_planes(table, player_id)])),
+                torch.from_numpy(np.concatenate([sc, ex])))
+    if variant == "v3rm":
+        P, sc = _encode_v3(table, player_id, as_numpy=True)
+        mw = int(getattr(table, "max_winds", 2))
+        rw = int(table.round_wind_idx)
+        rn = int(getattr(table, "round_number", 1))
+        cur = rw * 4 + (rn - 1)
+        rem = max(0, mw * 4 - 1 - cur) / 8.0
+        is_al = (rw >= mw) or (mw > 0 and rw == mw - 1 and rn >= 4)
+        pts = table.points
+        order = sorted(range(4), key=lambda s: (-int(pts[s]), s))
+        my_pos = order.index(player_id)
+        gap_above = 0.0 if my_pos == 0 else min(2.0, max(0.0, (int(pts[order[my_pos - 1]]) - int(pts[player_id])) / 25000.0))
+        gap_below = 0.0 if my_pos == 3 else min(2.0, max(0.0, (int(pts[player_id]) - int(pts[order[my_pos + 1]])) / 25000.0))
+        ex = np.array([
+            rem,
+            1.0 if is_al else 0.0,
+            min(max(float(getattr(table, "honba", 0)) / 8.0, 0.0), 1.0),
+            1.0 if mw == 1 else 0.0,
+            my_pos / 3.0,
+            gap_above,
+            gap_below,
+        ], dtype=np.float32)
         return (torch.from_numpy(np.concatenate([P, _red_planes(table, player_id)])),
                 torch.from_numpy(np.concatenate([sc, ex])))
     if variant == "v3r2":

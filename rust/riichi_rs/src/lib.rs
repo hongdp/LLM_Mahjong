@@ -96,6 +96,87 @@ fn py_legal_mask(actions: Vec<String>) -> (Vec<bool>, std::collections::HashMap<
     (mask.to_vec(), lk)
 }
 
+/// Fast additive native [B, 374] bool -> mortal46/mortal83 first-step mask [B, dim] bool.
+/// Mirrors `src/agents/dnn/m46_native.py:first_mask` (when dim=83, columns 46..83 are False).
+#[pyfunction]
+#[pyo3(name = "m46_first_mask")]
+#[pyo3(signature = (mask, called, dim=46))]
+fn py_m46_first_mask<'py>(
+    py: Python<'py>,
+    mask: numpy::PyReadonlyArray2<'py, bool>,
+    called: numpy::PyReadonlyArray1<'py, i64>,
+    dim: usize,
+) -> PyResult<Bound<'py, numpy::PyArray2<bool>>> {
+    use numpy::{PyArray2, PyArrayMethods};
+    if dim != 46 && dim != 83 {
+        return Err(pyo3::exceptions::PyValueError::new_err("dim must be 46 or 83"));
+    }
+    let m = mask.as_array();
+    let c = called.as_array();
+    let n = m.nrows();
+    if m.ncols() != encoder::ACTION_DIM {
+        return Err(pyo3::exceptions::PyValueError::new_err("mask must have 374 columns"));
+    }
+    if c.len() != n {
+        return Err(pyo3::exceptions::PyValueError::new_err("called length != mask rows"));
+    }
+    let out = PyArray2::<bool>::zeros_bound(py, [n, dim], false);
+    let out_slice = unsafe { out.as_slice_mut()? };
+    const T: usize = 34;
+    const FIVES: [usize; 3] = [4, 13, 22];
+    const DISCARD: usize = 0;
+    const RIICHI: usize = 1;
+    const CHI: usize = 2;
+    const PON: usize = 3;
+    const KAN: usize = 4;
+    const RON: usize = 5;
+    const TSUMO: usize = 6;
+    const SKIP: usize = 7;
+    const DISCARD0: usize = 8;
+    const RIICHI0: usize = 9;
+    const KYUUSHU: usize = 10;
+    for i in 0..n {
+        let row_out = &mut out_slice[i * dim..(i + 1) * dim];
+        for j in 0..T {
+            row_out[j] = m[[i, DISCARD * T + j]];
+        }
+        for k in 0..3 {
+            row_out[34 + k] = m[[i, DISCARD0 * T + FIVES[k]]];
+        }
+        let mut any_r = false;
+        let mut any_p = false;
+        let mut any_k = false;
+        let mut any_a = false;
+        let mut any_ry = false;
+        let mut any_s = false;
+        for j in 0..T {
+            any_r |= m[[i, RIICHI * T + j]] || m[[i, RIICHI0 * T + j]];
+            any_p |= m[[i, PON * T + j]];
+            any_k |= m[[i, KAN * T + j]];
+            any_a |= m[[i, RON * T + j]] || m[[i, TSUMO * T + j]];
+            any_ry |= m[[i, KYUUSHU * T + j]];
+            any_s |= m[[i, SKIP * T + j]];
+        }
+        row_out[37] = any_r;
+        let cv = c[i];
+        if (0..27).contains(&cv) {
+            let cs = cv / 9;
+            for (slot, d) in [(38usize, 1i64), (39, -1), (40, -2)] {
+                let k = cv + d;
+                if (0..27).contains(&k) && (k / 9 == cs) {
+                    row_out[slot] = m[[i, CHI * T + k as usize]];
+                }
+            }
+        }
+        row_out[41] = any_p;
+        row_out[42] = any_k;
+        row_out[43] = any_a;
+        row_out[44] = any_ry;
+        row_out[45] = any_s;
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn riichi_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<pyrandom::PyRandom>()?;
@@ -106,6 +187,7 @@ fn riichi_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_tile_only_as_triplet, m)?)?;
     m.add_function(wrap_pyfunction!(py_estimate_hand, m)?)?;
     m.add_function(wrap_pyfunction!(py_legal_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(py_m46_first_mask, m)?)?;
     m.add("__version__", "0.1.1")?;
     m.add("PLANE_Q", encoder::PLANE_Q)?;
     m.add("N_SCALARS_V3S", encoder::N_SCALARS_V3S)?;
