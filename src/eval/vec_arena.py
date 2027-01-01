@@ -38,7 +38,9 @@ def base_cfg(net, blob, device, seed0):
 
 def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
                      temp_a: float = 1.0, temp_b: float = 1.0,
-                     hanchan: bool = False):
+                     hanchan: bool = False, tonpu: bool = False,
+                     uma=None, point_weight: float = 1.0,
+                     sudden_death: bool = False, agari_yame: bool = False):
     """Vectorized duplicate match (perf 2026-08-30): reuses the trainer's
     batched-GPU rollout (collect_parallel arena mode) instead of the
     batch-1 per-move arena path — measured ~50x on the rating workload.
@@ -50,12 +52,18 @@ def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
 
     hanchan=True (exp56) swaps the per-deal generator for the full-match
     one (exp55-D's four-seat rollout, here in 2v2 arena seating) and
-    scores by uma instead of raw points: `deals` then counts MATCHES."""
+    scores by uma instead of raw points: `deals` then counts MATCHES.
+    tonpu=True (exp138) runs 4-hand East-only matches via play_tonpu_gen."""
     from src.agents.dnn.parallel_rollout import collect_parallel
+    is_match = bool(hanchan or tonpu)
     blob = torch.load(path_a, map_location="cpu")
     net = load_dnn(path_a, "cpu")
     cfg = base_cfg(net, blob, device, seed0)
-    cfg.update(hanchan=hanchan,
+    cfg.update(hanchan=is_match, tonpu=bool(tonpu),
+               match_uma=list(uma) if uma is not None else None,
+               match_point_weight=float(point_weight),
+               sudden_death=bool(sudden_death),
+               agari_yame=bool(agari_yame),
                arena=True, arena_temp_a=temp_a, arena_temp_b=temp_b,
                league=[{"name": "B", "path": path_b}],
                symmetrize=blob.get("symmetrize"))
@@ -69,14 +77,14 @@ def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
     rows = []
     for g in games:
         w = g["seed"] >> 1
-        if hanchan:
+        if is_match:
             # uma = final points - 25000 + placement bonus; sums to 0 over
             # the table, so A's total IS the match margin on the uma scale
-            uma = (g.get("hanchan") or {}).get("uma_points")
-            if not uma:
-                raise SystemExit("hanchan arena game carried no uma_points — "
-                                 "the hanchan generator did not run")
-            pts = uma
+            uma_pts = (g.get("hanchan") or {}).get("uma_points")
+            if not uma_pts:
+                raise SystemExit("match arena game carried no uma_points — "
+                                 "the match generator did not run")
+            pts = uma_pts
         else:
             pts = g["points"]
         A = sorted(g["learner_seats"])
@@ -84,11 +92,13 @@ def play_pair_vector(path_a, path_b, deals, seed0, parallel, device,
         b_pts = sum(pts[p] for p in range(4) if p not in A)
         rec = {"seed": g["seed"], "wall": g["seed"] >> 1, "a_seats": A,
                "a_pts": a_pts, "b_pts": b_pts}
-        if hanchan:
+        if is_match:
             rec["placements"] = list(g["hanchan"]["placements"])
             rec["n_deals"] = g["hanchan"]["n_deals"]
             rec["busted"] = bool(g["hanchan"]["busted"])
-            rec["uma"] = list(uma)
+            rec["uma"] = list(uma_pts)
+            if g.get("points") is not None:
+                rec["final_points"] = list(g["points"])
         rows.append(rec)
         pa, pb = per_wall.get(w, (0, 0))
         per_wall[w] = (pa + a_pts, pb + b_pts)

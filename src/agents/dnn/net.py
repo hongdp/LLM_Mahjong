@@ -348,7 +348,7 @@ def _widen_scalar_input(k: str, v, target):
     """exp89: a v3r checkpoint (29 scalars) loading into a v3s net (31): the
     first scalar Linear gains zero columns for the new inputs, so the loaded
     net is exactly the old one whenever the style scalars are zero."""
-    if (k.endswith("scalar_fc.0.weight") and v.dim() == 2 and target.dim() == 2
+    if (k.endswith(("scalar_fc.0.weight", "global_proj.weight")) and v.dim() == 2 and target.dim() == 2
             and v.shape[0] == target.shape[0] and v.shape[1] < target.shape[1]):
         out = torch.zeros_like(target)
         out[:, :v.shape[1]] = v

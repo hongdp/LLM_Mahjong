@@ -153,6 +153,12 @@ pub struct VecEnv {
     n_started: usize,
     hanchan: bool,
     max_deals: usize,
+    max_winds: usize,
+    uma: [i64; 4],
+    point_weight: f64,
+    sudden_death: bool,
+    agari_yame: bool,
+    reward_scale: f64,
     houjuu_extra: f64,
     houjuu_by_shanten: [f64; 3],
     seat_styles: std::collections::HashMap<u64, [[f64; 2]; 4]>, // exp89: per-seed (tau_d, tau_a) x 4 seats
@@ -247,14 +253,14 @@ fn deal_fact(t: &Table, n: usize) -> DealFact {
 /// A deal ended. Single deal: the game is over. Hanchan: pay this deal's driver
 /// point delta on each seat's last step of the deal (play_hanchan_gen, credit=None),
 /// advance the match and either start the next deal (returns false) or end (true).
-fn deal_done(g: &mut Game) -> bool {
+fn deal_done(g: &mut Game, reward_scale: f64) -> bool {
     let Some(ms) = g.ms.as_mut() else { return true };
     let before = ms.points;
     ms.settle(&g.table);
     let deal_idx = g.deal_facts.len();
     for p in 0..4 {
         if g.traj[p].len > g.deal_start_len[p] {
-            g.traj[p].add_last_reward((ms.points[p] - before[p]) as f64 * REWARD_SCALE);
+            g.traj[p].add_last_reward((ms.points[p] - before[p]) as f64 * ms.point_weight * reward_scale);
             g.deal_ends[p].push((deal_idx, g.traj[p].len - 1));
         }
     }
@@ -264,11 +270,13 @@ fn deal_done(g: &mut Game) -> bool {
     }
     let (dealer, rw, pts, kyo) = ms.begin_deal();
     let honba = ms.honba;
+    let max_winds = ms.max_winds;
     let n = ms.n as u64;
     let hx = g.table.houjuu_extra;
     let hs = g.table.houjuu_by_shanten;
     let st = g.table.seat_style;
     g.table = Table::new_hanchan(g.seed.wrapping_mul(1_000_003).wrapping_add(n), dealer, rw, pts, kyo, honba);
+    g.table.max_winds = max_winds;
     g.table.houjuu_extra = hx;
     g.table.houjuu_by_shanten = hs;
     g.table.seat_style = st;
@@ -282,7 +290,7 @@ fn deal_done(g: &mut Game) -> bool {
     false
 }
 
-fn finish(g: Game) -> Finished {
+fn finish(g: Game, reward_scale: f64) -> Finished {
     let t = &g.table;
     let mut traj = g.traj;
     let mut hanchan = None;
@@ -292,7 +300,8 @@ fn finish(g: Game) -> Finished {
         let res = ms.result();
         for p in 0..4 {
             if traj[p].len > 0 {
-                traj[p].add_last_reward((res.uma_points[p] - (ms.points[p] - 25000)) as f64 * REWARD_SCALE);
+                let raw_scaled = (ms.points[p] - 25000) as f64 * ms.point_weight;
+                traj[p].add_last_reward((res.uma_points[p] as f64 - raw_scaled) * reward_scale);
             }
         }
         points = res.final_points;
@@ -435,6 +444,11 @@ fn make_game(
     slot: usize,
     hanchan: bool,
     max_deals: usize,
+    max_winds: usize,
+    uma: [i64; 4],
+    point_weight: f64,
+    sudden_death: bool,
+    agari_yame: bool,
     randomize_round: bool,
     houjuu_extra: f64,
     houjuu_by_shanten: [f64; 3],
@@ -444,10 +458,12 @@ fn make_game(
     n_scalars: usize,
 ) -> Game {
     let (mut table, ms) = if hanchan {
-        let mut ms = MatchState::new(max_deals);
+        let mut ms = MatchState::new_with_config(max_deals, max_winds, uma, point_weight, sudden_death, agari_yame);
         let (dealer, rw, pts, kyo) = ms.begin_deal();
         let honba = ms.honba;
-        (Table::new_hanchan(seed.wrapping_mul(1_000_003).wrapping_add(ms.n as u64), dealer, rw, pts, kyo, honba), Some(ms))
+        let mut t = Table::new_hanchan(seed.wrapping_mul(1_000_003).wrapping_add(ms.n as u64), dealer, rw, pts, kyo, honba);
+        t.max_winds = ms.max_winds;
+        (t, Some(ms))
     } else {
         (Table::new_seeded(seed, randomize_round), None)
     };
@@ -503,6 +519,11 @@ impl VecEnv {
                         slot,
                         self.hanchan,
                         self.max_deals,
+                        self.max_winds,
+                        self.uma,
+                        self.point_weight,
+                        self.sudden_death,
+                        self.agari_yame,
                         self.randomize_round,
                         self.houjuu_extra,
                         self.houjuu_by_shanten,
@@ -523,8 +544,8 @@ impl VecEnv {
                 if let Some(g) = self.active[slot].as_mut() {
                     let mut done = settle_to_decision(g, cfg);
                     while done {
-                        if deal_done(g) {
-                            fin_opt = self.active[slot].take().map(finish);
+                        if deal_done(g, self.reward_scale) {
+                            fin_opt = self.active[slot].take().map(|gg| finish(gg, self.reward_scale));
                             break;
                         }
                         done = settle_to_decision(g, cfg);
@@ -544,6 +565,11 @@ impl VecEnv {
                         slot,
                         self.hanchan,
                         self.max_deals,
+                        self.max_winds,
+                        self.uma,
+                        self.point_weight,
+                        self.sudden_death,
+                        self.agari_yame,
                         self.randomize_round,
                         self.houjuu_extra,
                         self.houjuu_by_shanten,
@@ -570,6 +596,11 @@ impl VecEnv {
                         slot,
                         self.hanchan,
                         self.max_deals,
+                        self.max_winds,
+                        self.uma,
+                        self.point_weight,
+                        self.sudden_death,
+                        self.agari_yame,
                         self.randomize_round,
                         self.houjuu_extra,
                         self.houjuu_by_shanten,
@@ -595,9 +626,9 @@ impl VecEnv {
                 }
                 let mut done = settle_to_decision(g, cfg);
                 while done {
-                    if deal_done(g) {
+                    if deal_done(g, self.reward_scale) {
                         let g = slot.take().unwrap();
-                        return Some(finish(g));
+                        return Some(finish(g, self.reward_scale));
                     }
                     done = settle_to_decision(g, cfg);
                 }
@@ -634,11 +665,17 @@ struct ObsSlice<'a> {
 #[pymethods]
 impl VecEnv {
     #[new]
-    #[pyo3(signature = (seeds, k, gamma=0.995, shaping=false, shaping_scale=1.0, randomize_round=true, variant="v1r".to_string(), hanchan=false, max_deals=24, houjuu_extra=0.0, seat_styles=None, houjuu_by_shanten=None))]
-    fn new(seeds: Vec<u64>, k: usize, gamma: f64, shaping: bool, shaping_scale: f64, randomize_round: bool, variant: String, hanchan: bool, max_deals: usize, houjuu_extra: f64, seat_styles: Option<Vec<Vec<f64>>>, houjuu_by_shanten: Option<Vec<f64>>) -> PyResult<Self> {
+    #[pyo3(signature = (seeds, k, gamma=0.995, shaping=false, shaping_scale=1.0, randomize_round=true, variant="v1r".to_string(), hanchan=false, max_deals=24, houjuu_extra=0.0, seat_styles=None, houjuu_by_shanten=None, max_winds=2, uma=None, point_weight=1.0, sudden_death=false, agari_yame=false, reward_scale=None))]
+    fn new(seeds: Vec<u64>, k: usize, gamma: f64, shaping: bool, shaping_scale: f64, randomize_round: bool, variant: String, hanchan: bool, max_deals: usize, houjuu_extra: f64, seat_styles: Option<Vec<Vec<f64>>>, houjuu_by_shanten: Option<Vec<f64>>, max_winds: usize, uma: Option<Vec<i64>>, point_weight: f64, sudden_death: bool, agari_yame: bool, reward_scale: Option<f64>) -> PyResult<Self> {
         if hanchan && shaping {
             return Err(pyo3::exceptions::PyValueError::new_err("hanchan VecEnv: PBRS shaping is per-deal and not supported across a match"));
         }
+        let uma_arr = match uma {
+            None => crate::hanchan::UMA,
+            Some(v) if v.len() == 4 => [v[0], v[1], v[2], v[3]],
+            Some(_) => return Err(pyo3::exceptions::PyValueError::new_err("uma must be 4 ints [1st,2nd,3rd,4th]")),
+        };
+        let rscale = reward_scale.unwrap_or(REWARD_SCALE);
         let hbs = match houjuu_by_shanten {
             None => [0.0; 3],
             Some(v) if v.len() == 3 => [v[0], v[1], v[2]],
@@ -662,7 +699,14 @@ impl VecEnv {
             k, gamma, shaping, shaping_scale, randomize_round, variant,
             finished: Vec::new(),
             n_started: 0,
-            hanchan, max_deals, houjuu_extra,
+            hanchan, max_deals,
+            max_winds: max_winds.max(1),
+            uma: uma_arr,
+            point_weight,
+            sudden_death,
+            agari_yame,
+            reward_scale: rscale,
+            houjuu_extra,
             houjuu_by_shanten: hbs,
             seat_styles: style_map,
             offsets_buf: Vec::with_capacity(k),
@@ -694,7 +738,14 @@ impl VecEnv {
             k, gamma, shaping: false, shaping_scale: 1.0, randomize_round: true, variant,
             finished: Vec::new(),
             n_started: 0,
-            hanchan: false, max_deals: 24, houjuu_extra: 0.0,
+            hanchan: false, max_deals: 24,
+            max_winds: 2,
+            uma: crate::hanchan::UMA,
+            point_weight: 1.0,
+            sudden_death: false,
+            agari_yame: false,
+            reward_scale: REWARD_SCALE,
+            houjuu_extra: 0.0,
             houjuu_by_shanten: [0.0; 3],
             seat_styles: std::collections::HashMap::new(),
             offsets_buf: Vec::with_capacity(k),
@@ -720,7 +771,7 @@ impl VecEnv {
                 ms: None, deal_facts: Vec::new(), deal_start_len: [0; 4], deal_ends: Default::default(),
             };
             if done {
-                env.finished.push(finish(g));
+                env.finished.push(finish(g, env.reward_scale));
                 continue;
             }
             env.active[i] = Some(g);
@@ -844,9 +895,9 @@ impl VecEnv {
                     let mut done = apply_round(g, &a_slice[o..o + n], &l_slice[o..o + n])
                         || settle_to_decision(g, &cfg);
                     while done {
-                        if deal_done(g) {
+                        if deal_done(g, self.reward_scale) {
                             let g = slot.take().unwrap();
-                            return Some(finish(g));
+                            return Some(finish(g, self.reward_scale));
                         }
                         done = settle_to_decision(g, &cfg);
                     }

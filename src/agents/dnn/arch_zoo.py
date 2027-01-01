@@ -801,6 +801,10 @@ ZOO.update({
     "convformer_m_v3r_m83_b21": (lambda: ConvFormer46v2(
         160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),
+    # exp138: format-agnostic match-context variant (v3r + 7 match scalars, zero-init compatible with v3r)
+    "convformer_m_v3rm_m83_b21": (lambda: ConvFormer46v2(
+        160, 6, 5, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3 + 7,
+        encoder_variant="v3rm", n_buckets=21, indep_riichi_head=True), False),
     "convformer_ml_v3r_m83_b21": (lambda: ConvFormer46v2(
         192, 10, 6, in_planes=N_PLANES_V3R, in_scalars=N_SCALARS_V3,
         encoder_variant="v3r", n_buckets=21, indep_riichi_head=True), False),

@@ -205,10 +205,43 @@ pub const N_SCALARS_V3H: usize = N_SCALARS_V3 + 3;
 /// Python `v3rg`; the genbutsu rule is VecEnv.safe_info's (fold_option.genbutsu_34 on the Python side).
 pub const N_PLANES_V3RG: usize = N_PLANES_V3R + 1;
 pub const N_SCALARS_V3G: usize = N_SCALARS_V3 + 3;
+/// Format-agnostic match-context variant `v3rm`: `v3r` + 7 scalars
+/// [rounds_remaining/8, is_all_last, min(honba/8, 1), is_tonpu,
+///  my_rank/3, gap_above/25k, gap_below/25k].
+pub const N_SCALARS_V3M: usize = N_SCALARS_V3 + 7;
+
+#[inline]
+fn write_v3rm_extras(t: &Table, pid: usize, out: &mut [f32]) {
+    let mw = t.max_winds as i64;
+    let cur = t.round_wind_idx as i64 * 4 + (t.round_number as i64 - 1);
+    let rem = ((mw * 4 - 1) - cur).max(0) as f64 / 8.0;
+    let is_al = t.round_wind_idx >= t.max_winds
+        || (t.max_winds > 0 && t.round_wind_idx == t.max_winds - 1 && t.round_number >= 4);
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by_key(|&s| (-t.points[s], s));
+    let my_pos = order.iter().position(|&s| s == pid).unwrap_or(0);
+    let gap_above = if my_pos == 0 {
+        0.0
+    } else {
+        ((t.points[order[my_pos - 1]] - t.points[pid]) as f64 / 25000.0).clamp(0.0, 2.0)
+    };
+    let gap_below = if my_pos == 3 {
+        0.0
+    } else {
+        ((t.points[pid] - t.points[order[my_pos + 1]]) as f64 / 25000.0).clamp(0.0, 2.0)
+    };
+    out[0] = rem as f32;
+    out[1] = if is_al { 1.0 } else { 0.0 };
+    out[2] = ((t.honba as f64 / 8.0).clamp(0.0, 1.0)) as f32;
+    out[3] = if t.max_winds == 1 { 1.0 } else { 0.0 };
+    out[4] = (my_pos as f64 / 3.0) as f32;
+    out[5] = gap_above as f32;
+    out[6] = gap_below as f32;
+}
 
 pub fn planes_of(variant: &str) -> usize {
     match variant {
-        "v3r" | "v3s" | "v3rh" => N_PLANES_V3R,
+        "v3r" | "v3s" | "v3rh" | "v3rm" => N_PLANES_V3R,
         "v3rg" => N_PLANES_V3RG,
         _ => N_PLANES,
     }
@@ -219,6 +252,7 @@ pub fn scalars_of(variant: &str) -> usize {
         "v3r" => N_SCALARS_V3,
         "v3s" => N_SCALARS_V3S,
         "v3rh" => N_SCALARS_V3H,
+        "v3rm" => N_SCALARS_V3M,
         "v3rg" => N_SCALARS_V3G,
         _ => N_SCALARS,
     }
@@ -418,6 +452,11 @@ pub fn encode(t: &Table, pid: usize, variant: &str, planes: &mut [f32], scalars:
             scalars[N_SCALARS_V3] = (t.round_number as f64 / 4.0) as f32;
             scalars[N_SCALARS_V3 + 1] = ((t.honba as f64 / 8.0).min(1.0)) as f32;
             scalars[N_SCALARS_V3 + 2] = if t.round_wind_idx >= 1 && t.round_number >= 4 { 1.0 } else { 0.0 };
+        }
+        "v3rm" => {
+            debug_assert!(scalars.len() == N_SCALARS_V3M);
+            encode_v3r(t, pid, planes, &mut scalars[..N_SCALARS_V3]);
+            write_v3rm_extras(t, pid, &mut scalars[N_SCALARS_V3..N_SCALARS_V3M]);
         }
         "v3rg" => {
             debug_assert!(planes.len() == N_PLANES_V3RG * 34 && scalars.len() == N_SCALARS_V3G);
@@ -657,6 +696,11 @@ pub fn encode_u8(t: &Table, pid: usize, variant: &str, planes: &mut [u8], scalar
             scalars[N_SCALARS_V3] = (t.round_number as f64 / 4.0) as f32;
             scalars[N_SCALARS_V3 + 1] = ((t.honba as f64 / 8.0).min(1.0)) as f32;
             scalars[N_SCALARS_V3 + 2] = if t.round_wind_idx >= 1 && t.round_number >= 4 { 1.0 } else { 0.0 };
+        }
+        "v3rm" => {
+            debug_assert!(scalars.len() == N_SCALARS_V3M);
+            encode_v3r_u8(t, pid, planes, &mut scalars[..N_SCALARS_V3]);
+            write_v3rm_extras(t, pid, &mut scalars[N_SCALARS_V3..N_SCALARS_V3M]);
         }
         "v3rg" => {
             debug_assert!(planes.len() == N_PLANES_V3RG * 34 && scalars.len() == N_SCALARS_V3G);

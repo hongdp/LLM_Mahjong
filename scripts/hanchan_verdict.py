@@ -29,45 +29,93 @@ def seg_path(out_dir, tag, seed):
     return os.path.join(out_dir, f"{tag}_{seed}.json")
 
 
-def run_segment(ckpt, opponent, n, seed, out, parallel, device):
-    from scripts.run_elo_league import play_pair_vector
+def run_segment(ckpt, opponent, n, seed, out, parallel, device,
+                tonpu=False, uma=None, sudden_death=False, agari_yame=False):
+    from src.eval.vec_arena import play_pair_vector
 
     t0 = time.time()
-    scores, diffs, rows = play_pair_vector(ckpt, opponent, n, seed, parallel, device, temp_a=0.0, temp_b=0.0, hanchan=True)
-    json.dump({"ckpt": ckpt, "opponent": opponent, "seed0": seed, "n": n, "diff": list(map(float, diffs)),
+    kw = dict(temp_a=0.0, temp_b=0.0, hanchan=not tonpu)
+    if tonpu:
+        kw.update(tonpu=True, uma=uma, sudden_death=sudden_death, agari_yame=agari_yame)
+    scores, diffs, rows = play_pair_vector(ckpt, opponent, n, seed, parallel, device, **kw)
+    json.dump({"ckpt": ckpt, "opponent": opponent, "seed0": seed, "n": n, "tonpu": bool(tonpu),
+               "diff": list(map(float, diffs)),
                "score": list(map(float, scores)), "rows": rows}, open(out, "w"))
     return (time.time() - t0) / 60
 
 
 def load(out_dir, tag, seeds):
-    d, s = [], []
+    d, s, rows = [], [], []
     for seed in seeds:
         p = seg_path(out_dir, tag, seed)
         if not os.path.exists(p):
-            return None, None
+            return None, None, None
         j = json.load(open(p))
         d += j["diff"]
         s += j["score"]
-    return np.asarray(d, float) / 8.0, np.asarray(s, float)
+        rows += j.get("rows", [])
+    return np.asarray(d, float) / 8.0, np.asarray(s, float), rows
 
 
 def mse(x):
     return float(x.mean()), float(x.std(ddof=1) / np.sqrt(len(x)))
 
 
-def analyze(out_dir, tags, seeds, baseline):
+def _placement_and_pt_stats(rows, gold_4e_m2=(55.0, 25.0, -5.0, -65.0),
+                            gold_4e_m3=(55.0, 25.0, -5.0, -75.0)):
+    """Seat-level 1st/2nd/3rd/4th % and expected Gold 4E PT/seat/game (雀傑2 & 雀傑3) for A."""
+    counts = [0, 0, 0, 0]
+    pt_m2, pt_m3 = [], []
+    for r in rows:
+        pl = r.get("placements")
+        seats = r.get("a_seats") or []
+        fpts = r.get("final_points")
+        if not pl or not seats:
+            continue
+        for seat in seats:
+            rk = int(pl[seat]) - 1
+            if 0 <= rk < 4:
+                counts[rk] += 1
+                if fpts is not None:
+                    # Majsoul rounds (pts - 25000) / 1000 up (math.ceil) for gradingScore
+                    adj = float(np.ceil((float(fpts[seat]) - 25000.0) / 1000.0))
+                    pt_m2.append(gold_4e_m2[rk] + adj)
+                    pt_m3.append(gold_4e_m3[rk] + adj)
+    tot = sum(counts)
+    dist = [100.0 * c / tot for c in counts] if tot else None
+    def _pair(vals):
+        return (mse(np.asarray(vals, float)) if len(vals) > 1
+                else ((float(vals[0]), 0.0) if vals else (None, None)))
+    m2_m, m2_se = _pair(pt_m2)
+    m3_m, m3_se = _pair(pt_m3)
+    return dist, m2_m, m2_se, m3_m, m3_se
+
+
+def analyze(out_dir, tags, seeds, baseline, show_pt=False):
     base = load(out_dir, baseline, seeds)[0] if baseline else None
     out = {}
+    lbl = "tonpu" if show_pt else "hanchan"
     print(f"== seeds={seeds}")
     for tag in tags:
-        u, s = load(out_dir, tag, seeds)
+        u, s, rows = load(out_dir, tag, seeds)
         if u is None:
             print(f"{tag}: missing")
             continue
         m, se = mse(u)
         w, wse = mse(s)
-        row = {"n": len(u), "uma": m, "uma_se": se, "z": m / se, "match_win": w, "match_win_se": wse}
-        line = f"{tag}: n={len(u)} uma/seat/hanchan {m:+.0f} ± {se:.0f} (z {m / se:+.2f})  match-win {w:.4f} ± {wse:.4f}"
+        row = {"n": len(u), "uma": m, "uma_se": se, "z": m / se if se > 0 else 0.0,
+               "match_win": w, "match_win_se": wse}
+        line = f"{tag}: n={len(u)} uma/seat/{lbl} {m:+.0f} ± {se:.0f} (z {row['z']:+.2f})  match-win {w:.4f} ± {wse:.4f}"
+        dist, m2_m, m2_se, m3_m, m3_se = _placement_and_pt_stats(rows)
+        if dist is not None:
+            row["placements_pct"] = [round(x, 2) for x in dist]
+            line += f"  | 1/2/3/4 {dist[0]:.1f}/{dist[1]:.1f}/{dist[2]:.1f}/{dist[3]:.1f}%"
+        if show_pt and m2_m is not None:
+            row["gold4e_m2_pt"] = m2_m
+            row["gold4e_m2_pt_se"] = m2_se
+            row["gold4e_m3_pt"] = m3_m
+            row["gold4e_m3_pt_se"] = m3_se
+            line += f"  | Gold4E_M2_PT {m2_m:+.2f} ± {m2_se:.2f}  M3_PT {m3_m:+.2f} ± {m3_se:.2f}"
         if base is not None and tag != baseline and len(base) == len(u):
             pm, pse = mse(u - base)
             row.update({"vs_baseline": pm, "vs_baseline_se": pse})
@@ -88,9 +136,14 @@ def main():
     ap.add_argument("--parallel", type=int, default=8)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--analyze-only", action="store_true")
+    ap.add_argument("--tonpu", action="store_true", help="exp138: East-only 4-hand match verdict")
+    ap.add_argument("--uma", default=None, help="comma-separated 4 int uma bonuses for --tonpu")
+    ap.add_argument("--sudden-death", action="store_true")
+    ap.add_argument("--agari-yame", action="store_true")
     a = ap.parse_args()
     specs = [c.split("=", 1) for c in a.ckpts]
     seeds = [int(s) for s in a.seeds.split(",")]
+    uma = [int(x.strip()) for x in a.uma.split(",")] if a.uma else None
     os.makedirs(a.out_dir, exist_ok=True)
     if not a.analyze_only:
         if not a.opponent:
@@ -100,9 +153,11 @@ def main():
                 out = seg_path(a.out_dir, tag, seed)
                 if os.path.exists(out):
                     continue
-                mins = run_segment(ckpt, a.opponent, a.matches, seed, out, a.parallel, a.device)
+                mins = run_segment(ckpt, a.opponent, a.matches, seed, out, a.parallel, a.device,
+                                   tonpu=a.tonpu, uma=uma,
+                                   sudden_death=a.sudden_death, agari_yame=a.agari_yame)
                 print(f"{tag} seed={seed} done ({mins:.1f} min)", flush=True)
-    summary = analyze(a.out_dir, [t for t, _ in specs], seeds, a.baseline)
+    summary = analyze(a.out_dir, [t for t, _ in specs], seeds, a.baseline, show_pt=a.tonpu)
     json.dump(summary, open(os.path.join(a.out_dir, "summary.json"), "w"), indent=1)
 
 

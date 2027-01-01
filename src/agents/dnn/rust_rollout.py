@@ -332,8 +332,8 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                 "floor": float(cfg.get("fold_floor", 0.0) or 0.0), "wall": float(cfg.get("fold_floor_wall", 2.0)),
                 "floor_ref": float(cfg.get("fold_floor_ref", 0.01)), "n_legal": 0, "n_raw_above": 0, "raw_p_sum": 0.0}
         variant = "v3r"
-    if variant not in ("v1r", "v3r", "v3s", "v3rh", "v3rg"):
-        raise SystemExit(f"collect_rust: encoder variant {variant!r} not ported (v1r/v3r/v3s/v3rh/v3rg only)")
+    if variant not in ("v1r", "v3r", "v3s", "v3rh", "v3rm", "v3rg"):
+        raise SystemExit(f"collect_rust: encoder variant {variant!r} not ported (v1r/v3r/v3s/v3rh/v3rm/v3rg only)")
     # exp108 separate oracle critic: per observe() round the 319-dim privileged vector of every pending
     # row (VecEnv.oracle_info), indexed per (slot, seed, seat) like the fold log; finished episodes get
     # e["cfeats"] [T, 319] float16. Critic-only — the policy never sees it (see oracle_critic.py).
@@ -369,7 +369,13 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                            True, variant, hanchan=hanchan, max_deals=int(cfg.get("hanchan_max_deals", 24)),
                            houjuu_extra=float(cfg.get("houjuu_extra", 0.0) or 0.0),
                            seat_styles=seat_styles,
-                           houjuu_by_shanten=cfg.get("houjuu_by_shanten"))
+                           houjuu_by_shanten=cfg.get("houjuu_by_shanten"),
+                           max_winds=int(cfg.get("max_winds", 2)),
+                           uma=cfg.get("match_uma"),
+                           point_weight=float(cfg.get("match_point_weight", 1.0)),
+                           sudden_death=bool(cfg.get("sudden_death", False)),
+                           agari_yame=bool(cfg.get("agari_yame", False)),
+                           reward_scale=cfg.get("match_reward_scale"))
     temperature = float(cfg.get("temperature", 1.0))
     q = float(riichi_rs.PLANE_Q)
     dev = torch.device(device)
@@ -440,9 +446,9 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
     m46 = None
     _aspace = getattr(net, "action_space", None)
     if _aspace in ("mortal46", "mortal83"):
-        if fold is not None or noise_sigma > 0 or dev_p > 0 or pool or hanchan or oracle is not None or seat_styles:
+        if fold is not None or noise_sigma > 0 or dev_p > 0 or pool or oracle is not None or seat_styles:
             raise SystemExit(f"collect_rust: the {_aspace} space is exclusive with fold / param noise / dev_p / "
-                             "league pools / hanchan / oracle feats / style prior")
+                             "league pools / oracle feats / style prior")
         from src.agents.dnn import m46_native as _m46
         if k >= (1 << _M46_SLOT_BITS):
             raise SystemExit(f"collect_rust m46: {k} table slots exceed the {_M46_SLOT_BITS}-bit row key")
@@ -629,18 +635,19 @@ def collect_rust(net, n_games: int, cfg: dict, workers: int, seeds: Optional[Lis
                             e["ron_cost"] = np.stack([R[r][1][w] for r, w in ent])
             games.extend(new_games)
     collect_rust.last_m46 = None
-    if m46 is not None:
-        _rewrite_m46(games, m46)
-        collect_rust.last_m46 = {"rows": m46["n_rows"], "second_steps": m46["n_fu"],
-                                 "second_rate": m46["n_fu"] / max(m46["n_rows"], 1)}
     if hanchan and cfg.get("hanchan_credit") == "wpure":
-        # exp112: replace the engine's per-deal point deltas + lumped uma by the pure-W telescoping credit
+        # exp112: replace the engine's per-deal point deltas + lumped uma by the pure-W telescoping credit;
+        # MUST run before _rewrite_m46 so gm["deal_ends"] indices still match native step positions.
         from src.agents.dnn.hanchan_credit import PureW, rewrite_wpure
         wmod = collect_rust.__dict__.setdefault("_wpure", {})
         key = cfg.get("hanchan_w_path") or ""
         if key not in wmod:
             wmod[key] = PureW(cfg.get("hanchan_w_path"), device="cpu")
         collect_rust.last_wpure = rewrite_wpure(games, wmod[key], float(cfg.get("gamma", 0.995)))
+    if m46 is not None:
+        _rewrite_m46(games, m46)
+        collect_rust.last_m46 = {"rows": m46["n_rows"], "second_steps": m46["n_fu"],
+                                 "second_rate": m46["n_fu"] / max(m46["n_rows"], 1)}
     episodes, results = [], []
     agg = new_agg()
     lg = {}

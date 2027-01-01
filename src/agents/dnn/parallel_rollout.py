@@ -603,7 +603,19 @@ def _worker_vectorized(rank, n_games, seeds, cfg, net, pool_nets, cmode, K):
         # 1 for a duplicate pair, none for training rollouts
         wall_seed = ((seed >> 2) if cfg.get("table")
                      else (seed >> 1) if cfg.get("arena") else seed)
-        if cfg.get("hanchan"):
+        if cfg.get("tonpu"):
+            from src.tasks.mahjong.tonpu import play_tonpu_gen
+            gen = play_tonpu_gen(
+                wall_seed, shaping=cfg["shaping"],
+                max_deals=int(cfg.get("hanchan_max_deals", 24)),
+                max_winds=int(cfg.get("max_winds", 1)),
+                uma=cfg.get("match_uma"),
+                point_weight=float(cfg.get("match_point_weight", 1.0)),
+                sudden_death=bool(cfg.get("sudden_death", False)),
+                agari_yame=bool(cfg.get("agari_yame", False)),
+                reward_scale=cfg.get("match_reward_scale"),
+            )
+        elif cfg.get("hanchan"):
             from src.tasks.mahjong.hanchan import play_hanchan_gen
             gen = play_hanchan_gen(wall_seed, shaping=cfg["shaping"],
                                    credit=hanchan_credit)

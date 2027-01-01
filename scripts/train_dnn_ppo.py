@@ -169,6 +169,20 @@ def main():
     ap.add_argument("--hanchan_credit", choices=["w", "rank", "none", "wpure"], default="w",
                     help="per-deal credit in hanchan mode: w = learned placement value (exp55-D, human data), "
                          "rank = analytic rank-uma potential (pure, exp70), none = raw deal points + final uma only")
+    ap.add_argument("--tonpu", action="store_true",
+                    help="exp138: 4-hand East-only match mode (max_winds=1); implies --hanchan_pure unless --league is set")
+    ap.add_argument("--hanchan_max_deals", type=int, default=24,
+                    help="safety cap on deals per match in hanchan/tonpu mode")
+    ap.add_argument("--match_uma", default=None,
+                    help="comma-separated 4 int uma bonuses [1st,2nd,3rd,4th], e.g. '15000,5000,-5000,-15000'")
+    ap.add_argument("--match_point_weight", type=float, default=1.0,
+                    help="multiplier on (final_points - 25000) in match objective")
+    ap.add_argument("--match_reward_scale", type=float, default=None,
+                    help="reward scale override for match mode (None = engine REWARD_SCALE)")
+    ap.add_argument("--sudden_death", action="store_true",
+                    help="enable South/West sudden death when nobody >= 30k at scheduled match end")
+    ap.add_argument("--agari_yame", action="store_true",
+                    help="enable dealer-top stop in all-last when dealer leads with >= 30k")
     ap.add_argument("--league_opp_temp", type=float, default=None,
                     help="sampling temperature for frozen pool seats "
                          "(None = global temperature; 0 = greedy opponents)")
@@ -751,6 +765,8 @@ def main():
         # bench 2026-10-31: math-preserving fast ConvFormer trunk (batched suit conv + SDPA + optional compile)
         from src.agents.dnn.fast_convformer import enable_fast_convformer, fp8_scale_tensors, refresh_fp8_scales
         enable_fast_convformer(net, compile=args.compile, fp8=args.fp8)
+        if anchor is not None:
+            enable_fast_convformer(anchor, compile=args.compile, fp8=False)
         print(f"🚀 fast ConvFormer trunk{' + torch.compile' if args.compile else ''}"
               f"{' + FP8 (delayed)' if args.fp8 else ''}", flush=True)
     elif args.fast_trunk or args.compile:
@@ -942,7 +958,7 @@ def main():
         print(f"⚡ PBRS shaping on: Phi = -2*best_shanten (memoised), scale {args.shaping_scale}"
               + (f", schedule {args.shaping_schedule}" if shaping_sched else ""), flush=True)
     if args.cf_p > 0:
-        if args.hanchan or args.hanchan_pure:
+        if args.hanchan or args.hanchan_pure or args.tonpu:
             raise SystemExit("--cf_p is single-deal only (branch continuation has no match context)")
         print(f"🔀 counterfactual rollouts: p={args.cf_p} per {'discard' if args.cf_all else 'riichi-exposed discard'} "
               f"decision, k={args.cf_k} alternatives, scale {args.cf_scale}", flush=True)
@@ -976,10 +992,22 @@ def main():
         raise SystemExit("--houjuu_extra is implemented on the Rust engine only")
     if args.houjuu_extra:
         print(f"🛡 houjuu_extra {args.houjuu_extra:+.2f} (normalized units) added to the dealt-in seat's reward", flush=True)
-    if args.hanchan or args.hanchan_pure:
+    if args.hanchan or args.hanchan_pure or args.tonpu:
         cfg["hanchan"] = True
-        cfg["hanchan_pure"] = bool(args.hanchan_pure)
+        cfg["hanchan_pure"] = bool(args.hanchan_pure or (args.tonpu and not args.league))
         cfg["hanchan_credit"] = args.hanchan_credit
+        cfg["hanchan_max_deals"] = int(args.hanchan_max_deals)
+        cfg["max_winds"] = 1 if args.tonpu else 2
+        if args.match_uma:
+            _uma = [int(x.strip()) for x in args.match_uma.split(",")]
+            if len(_uma) != 4:
+                raise SystemExit("--match_uma must have 4 comma-separated integers")
+            cfg["match_uma"] = _uma
+        cfg["match_point_weight"] = float(args.match_point_weight)
+        cfg["match_reward_scale"] = (float(args.match_reward_scale)
+                                     if args.match_reward_scale is not None else None)
+        cfg["sudden_death"] = bool(args.sudden_death)
+        cfg["agari_yame"] = bool(args.agari_yame)
         if args.hanchan_credit == "wpure":
             # exp112: pure self-play W; an absent/missing path means the analytic rank-uma potential only
             cfg["hanchan_w_path"] = args.hanchan_w_path if (args.hanchan_w_path and os.path.exists(args.hanchan_w_path)
@@ -987,9 +1015,13 @@ def main():
             print(f"   wpure W: {cfg['hanchan_w_path'] or 'analytic rank-uma only (no MLP residual)'}", flush=True)
         else:
             cfg["hanchan_w_path"] = args.hanchan_w_path if args.hanchan_credit == "w" else None
-        if not args.hanchan_pure and not args.league:
+        if not cfg["hanchan_pure"] and not args.league:
             raise SystemExit("--hanchan (four-seat table) needs --league; use --hanchan_pure for mirror self-play")
-        print(f"🀄 hanchan mode: {'pure mirror (4 learner seats)' if args.hanchan_pure else 'exp55-D four-seat table'}, "
+        _mode_lbl = "tonpu (East-only)" if args.tonpu else "hanchan"
+        print(f"🀄 {_mode_lbl} mode: {'pure mirror (4 learner seats)' if cfg['hanchan_pure'] else 'exp55-D four-seat table'}, "
+              f"max_winds={cfg['max_winds']}, max_deals={cfg['hanchan_max_deals']}, uma={cfg.get('match_uma', 'default')}, "
+              f"pt_w={cfg['match_point_weight']}, rscale={cfg['match_reward_scale']}, "
+              f"sd={cfg['sudden_death']}, ay={cfg['agari_yame']}, "
               f"per-deal credit = {args.hanchan_credit}; games_per_iter counts MATCHES", flush=True)
     if args.gpu_infer:
         print(f"🚀 gpu_infer: batched rollout inference on {args.train_device} "
@@ -1122,6 +1154,8 @@ def main():
         def _p_slice_fp(idx):
             sl = planes[idx]
             return widen_planes(sl) if sl.dtype == torch.uint8 else sl
+        _anchor_u8 = bool(anchor is not None and getattr(anchor, "_accepts_uint8_planes", False))
+        _p_anchor = _p_slice if _anchor_u8 else _p_slice_fp
         scal = torch.from_numpy(cat("scalars")).to(dev)
         mask = torch.from_numpy(cat("mask")).to(dev)
         acts = torch.from_numpy(cat("actions")).to(dev)
@@ -1369,9 +1403,12 @@ def main():
                         if anchor is not None and args.bc_kl_coef > 0:
                             logp = torch.log_softmax(logits.float(), 1)
                             with torch.no_grad():
-                                alogits, _ = anchor.forward_with_value(
-                                    _p_slice_fp(u), scal[u], mask[u],
-                                    cfeats=cfe[u] if use_cf else None)
+                                with torch.autocast(
+                                        "cuda", torch.bfloat16,
+                                        enabled=args.amp_update and dev.type == "cuda"):
+                                    alogits, _ = anchor.forward_with_value(
+                                        _p_anchor(u), scal[u], mask[u],
+                                        cfeats=cfe[u] if use_cf else None)
                                 alogp = torch.log_softmax(alogits.float(), 1)
                             fin = torch.isfinite(logp) & torch.isfinite(alogp)
                             diff = torch.where(fin, logp - alogp, torch.zeros_like(logp))
@@ -1419,9 +1456,12 @@ def main():
                                 pg + args.value_coef * vl - ent_alpha * ent)
                         if not in_vwarm and anchor is not None and args.bc_kl_coef > 0:
                             with torch.no_grad():
-                                alogits, _ = anchor.forward_with_value(
-                                    _p_slice_fp(u), scal[u], mask[u],
-                                    cfeats=cfe[u] if use_cf else None)
+                                with torch.autocast(
+                                        "cuda", torch.bfloat16,
+                                        enabled=args.amp_update and dev.type == "cuda"):
+                                    alogits, _ = anchor.forward_with_value(
+                                        _p_anchor(u), scal[u], mask[u],
+                                        cfeats=cfe[u] if use_cf else None)
                                 alogp = torch.log_softmax(alogits.float(), 1)
                             # sanitize BEFORE the multiply: where() keeps the un-taken
                             # branch in the graph, so (-inf)-(-inf)=nan on masked slots

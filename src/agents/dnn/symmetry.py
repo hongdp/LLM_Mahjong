@@ -35,7 +35,7 @@ from src.agents.dnn import mortal_action as _ma
 
 TILE_TYPES = _enc.TILE_TYPES
 SUIT_PERMS: List[tuple] = [tuple(p) for p in itertools.permutations(range(3))]   # identity first
-PLANE_PER_TILE_VARIANTS = ("v1", "v1r", "v3", "v3r", "v3rh", "v3r2")
+PLANE_PER_TILE_VARIANTS = ("v1", "v1r", "v3", "v3r", "v3rh", "v3rm", "v3r2")
 _SUIT_CH = "mps"
 GREEN_TILES = ("2s", "3s", "4s", "6s", "8s", "6z")
 
